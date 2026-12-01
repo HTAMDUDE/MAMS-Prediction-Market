@@ -78,7 +78,7 @@ def test_leaderboard_and_how_it_works_render_for_everyone(monkeypatch, tmp_path)
     old_db = appmod.DB_PATH
     appmod.DB_PATH = str(tmp_path / "public-pages.db")
     appmod.init_db()
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     try:
         client = appmod.app.test_client()
         assert "Nobody has signed up yet" in client.get("/leaderboard").get_data(as_text=True)
@@ -266,7 +266,7 @@ def test_login_lockout_after_repeated_failures():
     r = client.post("/login", data={"csrf_token": csrf(client.get("/login")), "username": "lockme",
                                     "password": "secret1"})
     assert "Too many wrong passwords" in r.get_data(as_text=True)
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     r = client.post("/login", data={"csrf_token": csrf(client.get("/login")), "username": "lockme",
                                     "password": "secret1"})
     assert r.status_code == 302
@@ -330,7 +330,7 @@ def test_proposals_flow():
     path = os.path.join(tempfile.mkdtemp(), "proposals.db")
     old = appmod.DB_PATH
     appmod.DB_PATH = path
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     try:
         appmod.init_db()
         db = appmod.connect()
@@ -400,7 +400,7 @@ def test_blocking_and_bans_refund_bets():
     path = os.path.join(tempfile.mkdtemp(), "blocks.db")
     old = appmod.DB_PATH
     appmod.DB_PATH = path
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     try:
         appmod.init_db()
         db = appmod.connect()
@@ -468,7 +468,7 @@ def test_blocking_and_bans_refund_bets():
 def _fresh_db():
     path = os.path.join(tempfile.mkdtemp(), "pricing.db")
     appmod.DB_PATH = path
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     appmod.init_db()
     return appmod.connect()
 
@@ -814,7 +814,7 @@ def test_owner_cannot_be_overridden_by_other_admins():
     path = os.path.join(tempfile.mkdtemp(), "owner.db")
     old = appmod.DB_PATH
     appmod.DB_PATH = path
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     try:
         appmod.init_db()
         db = appmod.connect()
@@ -871,7 +871,7 @@ def test_owner_from_env_var(monkeypatch):
     path = os.path.join(tempfile.mkdtemp(), "owner_env.db")
     old = appmod.DB_PATH
     appmod.DB_PATH = path
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     monkeypatch.setattr(appmod, "OWNER_USERNAME", "realowner")
     try:
         appmod.init_db()
@@ -1957,7 +1957,7 @@ def test_admin_can_cancel_and_refund_one_purchase():
     path = os.path.join(tempfile.mkdtemp(), "cancel-trade.db")
     old = appmod.DB_PATH
     appmod.DB_PATH = path
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     try:
         appmod.init_db()
         db = appmod.connect()

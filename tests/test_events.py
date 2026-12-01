@@ -122,7 +122,7 @@ def test_email_failures_refusals_and_waits_are_logged(monkeypatch):
     post = lambda **d: c.post("/account/email", data={"csrf_token": csrf(c.get("/account/email")), **d})
     post(action="send", email="mailinator-user@mailinator.com")
     assert "mailinator" in events(db, "email_refused")[0]["detail"]
-    appmod._hits.clear()                                          # forget the sign-up's own code request
+    appmod.clear_rate_limits()                                          # forget the sign-up's own code request
     post(action="send", email="fine@example.org")
     post(action="send", email="fine@example.org")
     assert len(events(db, "email_code_wait")) == 1

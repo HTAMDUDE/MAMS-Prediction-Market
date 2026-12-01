@@ -159,3 +159,23 @@ def test_every_endpoint_is_rate_limited(monkeypatch):
     other = appmod.app.test_client()
     signup(other, "other")
     assert other.get("/").status_code == 200
+
+
+def test_an_ip_flood_does_not_block_browsers_that_have_logged_in_before(monkeypatch):
+    monkeypatch.setattr(appmod, "GLOBAL_LIMITS", {"user": (50, 60), "device": (50, 60), "ip": (5, 60),
+                                                  "static": (50, 60)})
+    db = _fresh_db()
+    signup(appmod.app.test_client(), "regular")
+    returning = appmod.app.test_client()
+    returning.get("/login")  # gets a device cookie
+    did = returning.get_cookie(appmod.DEVICE_COOKIE).value
+    uid = db.execute("SELECT id FROM users WHERE username = 'regular'").fetchone()[0]
+    db.execute("INSERT INTO login_events (user_id, username, event, device_id, created_at) "
+               "VALUES (?, 'regular', 'login', ?, 0)", (uid, did))
+    for _ in range(10):  # someone on the same network floods without cookies, or with made-up ones
+        appmod.app.test_client().get("/")
+        forger = appmod.app.test_client()
+        forger.set_cookie(appmod.DEVICE_COOKIE, "ab" * 16)
+        forger.get("/")
+    assert appmod.app.test_client().get("/").status_code == 429   # brand-new visitors share the IP bucket
+    assert returning.get("/login").status_code == 200             # a returning (logged-out) browser doesn't

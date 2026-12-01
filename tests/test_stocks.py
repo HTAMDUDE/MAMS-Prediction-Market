@@ -50,7 +50,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(appmod, "fetch_stock_closes", fake_fetch)
     old = appmod.DB_PATH
     appmod.DB_PATH = str(tmp_path / "stocks.db")
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     appmod.init_db()
     db = appmod.connect()
     yield db, prices

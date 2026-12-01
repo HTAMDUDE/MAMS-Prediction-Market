@@ -150,10 +150,11 @@ def test_temporary_password_signs_out_and_clears_lockout(capsys):
     db = _fresh_db()
     u = _user(db, "erin")
     for _ in range(10):
-        appmod.rate_limited(("login-fail", "erin"), 10, 300)
+        appmod.rate_limited(("login-fail-pair", "1.2.3.4", "erin"), 10, 300)
+        appmod.rate_limited(("login-fail-acct", "erin"), 30, 900)
     pw = appmod.set_temporary_password(db, u)
     assert len(pw) == 12
-    assert ("login-fail", "erin") not in appmod._hits
+    assert not [k for k in appmod.ratelimit.keys(appmod.rate_db_path()) if k[-1] == "erin"]
     assert appmod.check_password_hash(db.execute("SELECT password_hash FROM users WHERE id=?", (u,)).fetchone()[0], pw)
     assert _q(db, "SELECT session_gen FROM users WHERE id=?", u) == 1
     import reset_password
@@ -712,15 +713,25 @@ def test_admin_back_link_and_referrer_stay_on_site():
     assert r.headers["Location"] == "/leaderboard"
 
 
-def test_flooding_rate_limiter_keys_keeps_existing_lockouts():
-    appmod._hits.clear()
+def test_rate_limits_are_stored_in_sqlite_and_survive_a_reload(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAMS_RATE_DB", str(tmp_path / "limits.db"))
     for _ in range(10):
-        appmod.rate_limited(("login-fail", "victim"), 10, 300)
-    for i in range(appmod.HITS_MAX_KEYS + 50):
-        appmod.rate_limited(("login-fail", f"junk{i}"), 10, 300)
-    assert len(appmod._hits) <= appmod.HITS_MAX_KEYS
-    assert appmod.rate_limited(("login-fail", "victim"), 10, 300)  # still locked out
-    appmod._hits.clear()
+        appmod.rate_limited(("login-fail-acct", "victim"), 10, 300)
+    for i in range(500):  # lots of other keys don't push a live lockout out
+        appmod.rate_limited(("login-fail-acct", f"junk{i}"), 10, 300)
+    appmod.ratelimit._local.conns = {}  # a reload, or another worker process: fresh connections
+    assert appmod.rate_limited(("login-fail-acct", "victim"), 10, 300)  # still locked out
+    appmod.ratelimit.age(appmod.rate_db_path(), 301)
+    assert not appmod.rate_limited(("login-fail-acct", "victim"), 10, 300)  # but only within its window
+    appmod.ratelimit.age(appmod.rate_db_path(), 4000)
+    appmod.ratelimit._last_prune.clear()
+    appmod.rate_limited(("new",), 10, 60)  # pruning drops hits older than the longest window
+    assert appmod.ratelimit.keys(appmod.rate_db_path()) == [("new",)]
+
+
+def test_rate_limits_fail_open_if_the_store_breaks(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAMS_RATE_DB", str(tmp_path))  # a directory: SQLite can't open it
+    assert appmod.rate_limited(("x",), 0, 60) is False
 
 
 def test_security_headers_and_csp_nonce():
@@ -798,7 +809,7 @@ def test_signup_rejects_an_email_another_signup_is_confirming(monkeypatch):
     assert len(sent) == 1
     # an unconfirmed claim lapses after EMAIL_CLAIM_HOURS
     db.execute("UPDATE login_challenges SET requested_at = ?", (appmod.time.time() - 25 * 3600,))
-    appmod._hits.clear()
+    appmod.clear_rate_limits()
     c2.post("/register", data=form(c2, "second", "same@example.com"))
     assert _q(db, "SELECT COUNT(*) FROM users WHERE username = 'second'") == 1 and len(sent) == 2
 
@@ -820,8 +831,7 @@ def test_codes_at_most_once_a_minute_per_account_and_per_address(monkeypatch):
     assert "Wait" in _email_post(b, action="send", email="one@example.com").get_data(as_text=True)
     assert len(sent) == 1
     # a minute later it's fine
-    for k in list(appmod._hits):
-        appmod._hits[k] = [t - 61 for t in appmod._hits[k]]
+    appmod.ratelimit.age(appmod.rate_db_path(), 61)
     _email_post(a, action="send", email="two@example.com")
     assert len(sent) == 2 and sent[-1][0] == "two@example.com"
 

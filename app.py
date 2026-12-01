@@ -30,6 +30,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import credit
 import eventlog
 import lmsr
+import ratelimit
 import security
 
 # All times (closing times, daily bonus reset) use school time, even on servers that run in UTC.
@@ -139,23 +140,10 @@ log = logging.getLogger("mams")
 
 # Simple in-memory rate limiting (one server process is plenty for a school site).
 # Limits are generous because a whole school can share one public IP address.
-_hits = {}
-_hits_lock = threading.Lock()  # Flask may serve requests on several threads
-HITS_MAX_KEYS = 10000
-HITS_MAX_WINDOW = 3600  # the longest window any limit uses
-
-
-def _prune_hits(now):
-    """Keep _hits bounded without forgetting live limits. (Clearing everything would let someone wipe every
-    lockout just by trying lots of different usernames.) Drops keys with no hit inside the longest window, then,
-    if still too many, the ones with the fewest recent hits (oldest first), so keys close to a limit survive a flood
-    of one-off keys. Caller holds _hits_lock."""
-    for key in [k for k, ts in _hits.items() if not ts or now - ts[-1] >= HITS_MAX_WINDOW]:
-        del _hits[key]
-    if len(_hits) > HITS_MAX_KEYS:
-        by_age = sorted(_hits, key=lambda k: (len(_hits[k]), _hits[k][-1]))
-        for key in by_age[:len(_hits) - int(HITS_MAX_KEYS * 0.8)]:
-            del _hits[key]
+# Rate-limit counters live in their own SQLite file next to the database (see ratelimit.py), so they survive a reload
+# and are shared by every worker process. MAMS_RATE_DB moves it.
+def rate_db_path():
+    return os.environ.get("MAMS_RATE_DB") or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "ratelimits.db")
 
 
 TRADE_LIMITS = ((60, 60), (600, 3600))  # trades per user: 60 a minute, 600 an hour
@@ -163,22 +151,23 @@ PROPOSE_LIMIT = (10, 3600)              # market proposals per user per hour
 # heavy read-only pages (leaderboard, all loans, credit pages): per account when logged in, per IP otherwise. The
 # per-IP figure is higher because a whole school can share one address.
 HEAVY_PAGE_LIMITS = {"user": (60, 60), "ip": (240, 60)}
-# Every request, whatever the endpoint, on top of the stricter limits above: per account when logged in, per IP when
-# not, and a looser per-IP bucket for static files (a page load fetches several). (limit, window seconds)
-GLOBAL_LIMITS = {"user": (300, 60), "ip": (1200, 60), "static": (3000, 60)}
+# Every request, whatever the endpoint, on top of the stricter limits above. (limit, window seconds)
+#   user:   logged in, per account
+#   device: logged out, per browser, for a browser whose device cookie has logged into some account before
+#   ip:     everything else logged out (no cookie, a new one, or a made-up one), per IP. A whole school shares an
+#           address, so someone flooding this only slows down brand-new visitors, not people who've used the site.
+#   static: static files (a page load fetches several), per account/known browser, else per IP
+GLOBAL_LIMITS = {"user": (300, 60), "device": (300, 60), "ip": (1200, 60), "static": (3000, 60)}
 
 
 def rate_limited(key, limit, window_seconds):
-    now = time.time()
-    with _hits_lock:
-        recent = [t for t in _hits.get(key, []) if now - t < window_seconds]
-        limited = len(recent) >= limit
-        if not limited:
-            recent.append(now)
-        _hits[key] = recent
-        if len(_hits) > HITS_MAX_KEYS:
-            _prune_hits(now)
-        return limited
+    """Count a hit on `key`; True (and not counted) if it already had `limit` hits in the last `window_seconds`."""
+    return ratelimit.hit(rate_db_path(), key, limit, window_seconds)
+
+
+def clear_rate_limits():
+    """Forget every counter (tests, and starting afresh)."""
+    ratelimit.clear_all(rate_db_path())
 
 
 # ---------------------------------------------------------------- database
@@ -266,16 +255,28 @@ def start_request():
     g.started = time.time()
 
 
+def device_has_logged_in(did):
+    """Has a browser with this device cookie ever signed up, logged in or confirmed an email? A made-up cookie
+    can't pass: real ones are random, HttpOnly and never shown to anyone."""
+    return get_db().execute("SELECT 1 FROM login_events WHERE event IN ('login', 'signup', 'verify') "
+                            "AND device_id = ? LIMIT 1", (did,)).fetchone() is not None
+
+
 @app.before_request
 def global_rate_limit():
     """Refuse floods on any endpoint before doing any work (it runs ahead of the database hooks). The account comes
     from the signed session cookie, so this needs no database lookup."""
-    if request.endpoint in PWA_ENDPOINTS:
-        key, (limit, window) = ("all-static", request.remote_addr), GLOBAL_LIMITS["static"]
-    elif session.get("uid"):
-        key, (limit, window) = ("all-user", session["uid"]), GLOBAL_LIMITS["user"]
+    if session.get("uid"):
+        who, bucket = ("user", session["uid"]), "user"
     else:
-        key, (limit, window) = ("all-ip", request.remote_addr), GLOBAL_LIMITS["ip"]
+        did = request.cookies.get(DEVICE_COOKIE, "")
+        if re.fullmatch(r"[0-9a-f]{32}", did) and device_has_logged_in(did):
+            who, bucket = ("device", did), "device"
+        else:
+            who, bucket = ("ip", request.remote_addr), "ip"
+    if request.endpoint in PWA_ENDPOINTS:
+        bucket = "static"
+    key, (limit, window) = ("all", bucket) + who, GLOBAL_LIMITS[bucket]
     if rate_limited(key, limit, window):
         if not rate_limited(("flood-logged",) + key, 1, window):  # one event per flood per minute, not per request
             log_event("page_throttled", detail=f"site-wide limit: {request.method} {request.path}")
@@ -2616,24 +2617,20 @@ def register():
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        if rate_limited(("login-ip", request.remote_addr), 120, 60):
-            log_event("login_rate_limited", detail="over 120 attempts a minute from this IP")
-            flash("Too many log-in attempts from this network. Wait a minute and try again.", "error")
-            return render_template("login.html")
         name = request.form.get("username", "").strip()
-        fail_key = ("login-fail", name.lower())
-        with _hits_lock:
-            recent_fails = [t for t in _hits.get(fail_key, []) if time.time() - t < 300]
-        if len(recent_fails) >= 10:
-            log_event("login_locked", username=name if USERNAME_RE.match(name) else "", detail="10 wrong passwords in 5 minutes")
-            flash("Too many wrong passwords for this account. Wait 5 minutes and try again.", "error")
+        db = get_db()
+        u = db.execute("SELECT * FROM users WHERE username = ?", (name,)).fetchone()
+        known = u is not None and known_device(db, u["id"])
+        lock = login_lockout(name, known)
+        if lock:
+            log_event("login_locked" if lock != "ip" else "login_rate_limited",
+                      username=name if USERNAME_RE.match(name) else "", detail=LOGIN_LOCK_LOG[lock])
+            flash(LOGIN_LOCK_MESSAGES[lock], "error")
             return render_template("login.html")
-        u = get_db().execute("SELECT * FROM users WHERE username = ?", (name,)).fetchone()
         # Unknown usernames still pay for a hash check, so response time doesn't reveal which accounts exist.
         ok = check_password_hash(u["password_hash"] if u else DUMMY_PASSWORD_HASH, request.form.get("password", ""))
         if u and ok:
-            with _hits_lock:
-                _hits.pop(fail_key, None)
+            clear_login_failures(name)
             session.clear()
             session.permanent = True
             session["uid"] = u["id"]
@@ -2642,7 +2639,7 @@ def login():
             log_event("login_ok", user=u)
             track(db, u["id"], u["username"], "login", request.form.get("fp", ""))
             return redirect(safe_path(request.args.get("next", ""), url_for("index")))
-        rate_limited(fail_key, 10, 300)  # record the failure
+        record_login_failure(name, known)
         # An unknown name is only logged if it looks like a username (people sometimes paste a password into that box).
         log_event("login_failed" if u else "login_unknown_user", user=u,
                   username=None if u else (name if USERNAME_RE.match(name) else "(not a username)"),
@@ -2654,6 +2651,85 @@ def login():
                               request.headers.get("User-Agent", "")[:400], g.device_id, time.time()))
         flash("Wrong username or password.", "error")
     return render_template("login.html")
+
+
+# ---------------------------------------------------------------- login lockouts
+# Wrong passwords lock out the browser they come from, not the account, so nobody can lock someone else out by
+# typing their username with bad passwords. A browser is recognised by its random, HttpOnly device cookie, which
+# an attacker can't copy from someone else.
+#   - A browser that has logged into this account before only has its own counter (LOGIN_DEVICE_LIMIT).
+#   - Any other browser is limited per IP + username (LOGIN_PAIR_LIMIT). Dropping the cookie doesn't escape this.
+#   - Across all IPs, one account takes at most LOGIN_ACCOUNT_LIMIT guesses from unrecognised browsers (a spread-out
+#     guessing attack). Recognised browsers ignore this, so the real owner can still log in from their own device.
+#   - LOGIN_IP_LIMIT attempts a minute from one IP (from unrecognised browsers) stops one machine hammering the
+#     server. It's generous because a whole school shares one address, and recognised browsers skip it.
+# A correct password clears that username's counters.
+LOGIN_DEVICE_LIMIT = (10, 300)    # (attempts, seconds)
+LOGIN_PAIR_LIMIT = (10, 300)
+LOGIN_ACCOUNT_LIMIT = (30, 900)
+LOGIN_IP_LIMIT = (120, 60)
+LOGIN_FAIL_KINDS = ("login-fail-dev", "login-fail-pair", "login-fail-acct")
+LOGIN_LOCK_MESSAGES = {
+    "device": "Too many wrong passwords from this browser. Wait 5 minutes and try again.",
+    "pair": "Too many wrong passwords for this account from this network. Wait 5 minutes and try again, or log in "
+            "from a browser you've used for this account before.",
+    "account": "Too many wrong passwords for this account recently. Wait 15 minutes, or log in from a browser "
+               "you've used for this account before.",
+    "ip": "Too many log-in attempts from this network. Wait a minute and try again.",
+}
+LOGIN_LOCK_LOG = {
+    "device": "10 wrong passwords in 5 minutes from a browser this account has used",
+    "pair": "10 wrong passwords in 5 minutes from this IP (new browser)",
+    "account": "30 wrong passwords in 15 minutes from new browsers across all IPs",
+    "ip": "over 120 attempts a minute from this IP (new browsers)",
+}
+
+
+def known_device(db, uid):
+    """Has this browser (its device cookie) logged into, signed up for or confirmed the email of this account?"""
+    did = g.get("device_id", "")
+    return bool(did) and not g.get("new_device") and db.execute(
+        "SELECT 1 FROM login_events WHERE user_id = ? AND device_id = ? AND event IN ('login', 'signup', 'verify') "
+        "LIMIT 1", (uid, did)).fetchone() is not None
+
+
+def _login_keys(name):
+    name = name.lower()
+    return {"device": ("login-fail-dev", g.get("device_id", ""), name),
+            "pair": ("login-fail-pair", request.remote_addr, name),
+            "account": ("login-fail-acct", name)}
+
+
+def _recent_hits(key, window):
+    return ratelimit.count(rate_db_path(), key, window)
+
+
+def login_lockout(name, known):
+    """Which lock, if any, stops this attempt: device | pair | account | ip | None."""
+    keys = _login_keys(name)
+    if known:
+        return "device" if _recent_hits(keys["device"], LOGIN_DEVICE_LIMIT[1]) >= LOGIN_DEVICE_LIMIT[0] else None
+    if rate_limited(("login-ip", request.remote_addr), *LOGIN_IP_LIMIT):
+        return "ip"
+    if _recent_hits(keys["pair"], LOGIN_PAIR_LIMIT[1]) >= LOGIN_PAIR_LIMIT[0]:
+        return "pair"
+    if _recent_hits(keys["account"], LOGIN_ACCOUNT_LIMIT[1]) >= LOGIN_ACCOUNT_LIMIT[0]:
+        return "account"
+    return None
+
+
+def record_login_failure(name, known):
+    keys = _login_keys(name)
+    if known:  # the owner mistyping on their own device doesn't count towards locks that affect other browsers
+        rate_limited(keys["device"], *LOGIN_DEVICE_LIMIT)
+        return
+    rate_limited(keys["pair"], *LOGIN_PAIR_LIMIT)
+    rate_limited(keys["account"], *LOGIN_ACCOUNT_LIMIT)
+
+
+def clear_login_failures(name):
+    """Forget every wrong-password count for this username (after a correct password or a password reset)."""
+    ratelimit.clear(rate_db_path(), LOGIN_FAIL_KINDS, name.lower())
 
 
 DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(16))
@@ -2760,13 +2836,10 @@ def code_wait(user_id, email):
     later). 0 means go ahead, and starts the next wait."""
     keys = [("email-code-minute", user_id), ("email-code-to", security.normalize_email(email)[1] or email.casefold())]
     now = time.time()
-    with _hits_lock:
-        last = max((t for k in keys for t in _hits.get(k, [])), default=0.0)
-        left = LOGIN_CODE_RESEND_DELAY - (now - last)
-        if left > 0:
-            return math.ceil(left)
-        for k in keys:
-            _hits[k] = [now]
+    left = LOGIN_CODE_RESEND_DELAY - (now - ratelimit.last(rate_db_path(), keys))
+    if left > 0:
+        return math.ceil(left)
+    ratelimit.reset(rate_db_path(), keys, now)
     return 0
 
 
@@ -2876,8 +2949,7 @@ def set_temporary_password(db, user_id):
     name = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()["username"]
     db.execute("UPDATE users SET password_hash = ?, session_gen = session_gen + 1 WHERE id = ?",
                (generate_password_hash(pw), user_id))
-    with _hits_lock:
-        _hits.pop(("login-fail", name.lower()), None)
+    clear_login_failures(name)
     return pw
 
 
