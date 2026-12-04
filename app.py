@@ -3336,10 +3336,8 @@ def change_password():
         session["gen"] = g.user["session_gen"] + 1  # keep this device signed in; every other one is signed out
         log_event("password_changed", detail="other devices were signed out")
         flash("Password changed.", "success")
-    nxt = (request.form.get("next") or "").strip()
-    if nxt.startswith("/") and not nxt.startswith("//"):
-        return redirect(nxt)
-    return redirect(url_for("portfolio") + "#account")
+    # safe_path also refuses "/\\host" and other tricks that would send people to another site
+    return redirect(safe_path((request.form.get("next") or "").strip(), url_for("portfolio") + "#account"))
 
 
 @app.post("/logout")

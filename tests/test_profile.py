@@ -93,3 +93,18 @@ def test_profile_menu_and_name_email_password_changes(client):
     pw_hash = db.execute("SELECT password_hash FROM users WHERE id = ?", (alice,)).fetchone()["password_hash"]
     assert appmod.check_password_hash(pw_hash, "newpass123")
     db.close()
+
+
+def test_password_change_never_redirects_off_site():
+    import test_market as tm
+    db = tm._fresh_db()
+    c = tm.appmod.app.test_client()
+    tm.signup(c, "redir")
+    for bad in ("//evil.com", "/\\evil.com", "https://evil.com"):
+        r = c.post("/account/password", data={"csrf_token": tm.csrf(c.get("/profile")), "current": "nope",
+                                              "new": "whatever1", "next": bad})
+        assert "evil.com" not in r.headers["Location"]
+    r = c.post("/account/password", data={"csrf_token": tm.csrf(c.get("/profile")), "current": "nope",
+                                          "new": "whatever1", "next": "/profile"})
+    assert r.headers["Location"].endswith("/profile")
+    db.close()
