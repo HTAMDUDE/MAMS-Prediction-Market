@@ -50,10 +50,10 @@ def score(db, uid):
 
 def test_new_player_is_a_thin_file_in_the_middle_band():
     db = _fresh_db()
-    ann = _user(db, "ann")
+    ann = _user(db, "ann", balance=50)
     c = score(db, ann)
     assert c["thin"] and 580 <= c["score"] <= 680
-    assert appmod.credit_limit(db, ann)[0] == 500.0          # a new player keeps the old floor
+    assert appmod.credit_limit(db, ann)[0] == 500.0          # a new, nearly broke player keeps the floor
 
 
 def test_repaying_on_time_raises_the_score_and_late_and_default_cost_more():
@@ -119,7 +119,7 @@ def test_the_multiplier_scales_the_limit_and_an_override_wins():
         make_loan(db, ann, bob, started=40)
     c = score(db, bob)
     detail = appmod.credit_limit_detail(db, bob)
-    assert c["multiplier"] > 1 and detail["limit"] == pytest.approx(0.5 * 10000 * c["multiplier"])
+    assert c["multiplier"] > 1 and detail["limit"] == pytest.approx(appmod.LOAN_CREDIT_RATIO * 10000 * c["multiplier"])
     db.execute("UPDATE user_credit SET limit_override = 123 WHERE user_id = ?", (bob,))
     assert appmod.credit_limit(db, bob)[0] == 123
 
@@ -129,6 +129,7 @@ def test_a_poor_score_shrinks_the_floor():
     ann, bob = _user(db, "ann"), _user(db, "bob")
     make_loan(db, ann, bob, status="active", started=60)
     c = score(db, bob)
+    db.execute("UPDATE users SET balance = 0 WHERE id = ?", (bob,))  # nothing above the debt: only the floor is left
     assert c["multiplier"] < 0.75 and appmod.credit_limit(db, bob)[0] < 500
 
 
@@ -176,7 +177,7 @@ def test_config_validation():
 
 def test_admins_are_not_scored():
     db = _fresh_db()
-    admin = _user(db, "boss")
+    admin = _user(db, "boss", balance=50)
     db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (admin,))
     assert appmod.apply_credit(db, admin) is None and appmod.get_credit(db, admin) is None
     assert appmod.credit_limit(db, admin)[0] == 500.0
@@ -419,3 +420,59 @@ def test_credit_report_lists_why_it_was_rescored_but_hides_review_reasons_from_t
     mine = bob_c.get("/credit").get_data(as_text=True)
     assert "loan repayment" in mine and "Account review" in mine and "risk status" not in mine
     assert "risk status" in admin.get("/credit/bob").get_data(as_text=True)
+
+
+def test_paying_late_costs_real_points_and_fades_over_time():
+    db = _fresh_db()
+    lender = _user(db, "lender")
+    ontime, late, late_long_ago = _user(db, "ontime"), _user(db, "late"), _user(db, "oldlate")
+    for b in (ontime, late, late_long_ago):
+        for k in range(3):
+            make_loan(db, lender, b, started=200 - 40 * k)  # three earlier loans, all on time
+    make_loan(db, lender, ontime, started=20)
+    make_loan(db, lender, late, started=20, closed_after=8)          # one day late
+    make_loan(db, lender, late_long_ago, started=300, closed_after=8)  # one day late, almost a year ago
+    good, bad, old = score(db, ontime), score(db, late), score(db, late_long_ago)
+    assert good["score"] - bad["score"] >= 40                         # a single day late is a big hit
+    assert any("Repaid 1 loan(s) late" in r[1] for r in bad["reasons"])
+    assert bad["score"] < old["score"] < good["score"] + 1           # and it fades, but doesn't vanish at once
+
+
+def test_more_late_loans_cost_more_up_to_a_cap():
+    db = _fresh_db()
+    lender = _user(db, "lender")
+    scores = []
+    for n in (1, 3, 12):
+        b = _user(db, f"late{n}")
+        for k in range(n):
+            make_loan(db, lender, b, started=10, closed_after=9)
+        scores.append(score(db, b))
+    assert scores[0]["score"] > scores[1]["score"] >= scores[2]["score"]
+    pen = [-r[0] for r in scores[2]["reasons"] if "late" in r[1] and r[1].startswith("Repaid")]
+    assert pen and pen[0] <= credit.DEFAULTS["late_penalty_cap"]
+
+
+def test_each_extra_loan_costs_a_little():
+    db = _fresh_db()
+    lender = _user(db, "lender")
+    one, four, many = _user(db, "one"), _user(db, "four"), _user(db, "many")
+    for b, n in ((one, 1), (four, 4), (many, 15)):
+        for k in range(n):
+            make_loan(db, lender, b, started=60 + k)   # all repaid on time, outside the 14-day velocity window
+    s1, s4, s15 = score(db, one), score(db, four), score(db, many)
+    reason = [r for r in s4["reasons"] if "Took out 4 loans" in r[1]]
+    assert reason and reason[0][0] == -3 * credit.DEFAULTS["loan_count_penalty"]   # slight: 4 points per extra loan
+    assert not [r for r in s1["reasons"] if "Took out" in r[1]]                    # the first loan is free
+    assert [r for r in s15["reasons"] if "Took out" in r[1]][0][0] == -credit.DEFAULTS["loan_count_cap"]
+    old = _user(db, "old")
+    for k in range(4):
+        make_loan(db, lender, old, started=120 + k)    # loans older than 90 days don't count
+    assert not [r for r in score(db, old)["reasons"] if "Took out" in r[1]]
+
+
+def test_limit_is_seven_times_net_worth_for_a_good_score():
+    db = _fresh_db()
+    bob = _user(db, "bob", balance=2000)
+    detail = appmod.credit_limit_detail(db, bob)
+    assert detail["limit"] == pytest.approx(7 * 2000 * detail["multiplier"])
+    assert credit.DEFAULTS["limit_ratio"] == appmod.LOAN_CREDIT_RATIO == 7.0

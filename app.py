@@ -96,7 +96,7 @@ LOAN_MAX_RATE = 100.0
 LOAN_MAX_DAYS = 30
 # Borrowing limits and what happens when a loan isn't paid back (see the loans section below).
 LOAN_CREDIT_FLOOR = 500.0   # anyone can owe at least this much in total...
-LOAN_CREDIT_RATIO = 0.5     # ...or this share of cash + bets - debts, whichever is more
+LOAN_CREDIT_RATIO = 7.0     # ...or this many times cash + bets - debts, whichever is more (times the credit multiplier)
 LOAN_MAX_ACTIVE = 5         # running loans as a borrower
 LOAN_GRACE_DAYS = 2         # after the due date, before lenders may sell or take over the borrower's bets
 LOAN_LATE_FEE = 0.10        # added to what's still owed when a loan goes past its due date, then again at the start of
@@ -4186,8 +4186,8 @@ def score_missing(db, limit=300):
 
 
 def credit_limit_detail(db, user_id, credit_row=None, books=None):
-    """How much this player may owe in total, and how that comes about: the old rule (the floor, or half of cash +
-    the sell-now value of bets - debts, whichever is more) times a multiplier from their credit score, unless an
+    """How much this player may owe in total, and how that comes about: the floor, or LOAN_CREDIT_RATIO times (cash +
+    the sell-now value of bets - debts), whichever is more, times a multiplier from their credit score, unless an
     admin fixed their limit. Money they're owed doesn't count, so lending to an alt can't raise it."""
     cfg = credit_config(db)
     cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]

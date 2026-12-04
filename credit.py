@@ -12,8 +12,9 @@ The score is 300 + 550 x the weighted average of six factors, each valued 0..1:
   stability    cash cushion over debt, balance volatility and how active the account has been recently
   velocity     how many loans were taken recently (like hard inquiries)
 
-then: new borrowers are clamped to a middle band, hard caps apply for default / overdue / held accounts, an alt-risk
-penalty is subtracted, and finally an admin's manual adjustment. Every number below can be overridden by the
+then: new borrowers are clamped to a middle band, points come off for loans repaid late and for taking out many
+loans, hard caps apply for default / overdue / held accounts, an alt-risk penalty is subtracted, and finally an
+admin's manual adjustment. Every number below can be overridden by the
 `credit_cfg` site setting (see merged_config).
 """
 import copy
@@ -34,8 +35,12 @@ DEFAULTS = {
     "default_cap": 450, "overdue_cap": 560, "held_cap": 500,
     "risk_floor": 30, "risk_penalty": 0.8,   # alt-risk score at/above the floor costs penalty x risk points
     "grace_days": 2,                    # keep equal to LOAN_GRACE_DAYS
-    "limit_floor": 500.0, "limit_ratio": 0.5,
+    "limit_floor": 500.0, "limit_ratio": 7.0,
     "max_adjust": 150,
+    # Each loan repaid late takes late_penalty points off, fading with half_life, up to late_penalty_cap in total.
+    "late_penalty": 25, "late_penalty_cap": 120,
+    # Each loan taken in the last loan_count_days beyond the first takes loan_count_penalty points off, up to the cap.
+    "loan_count_penalty": 4, "loan_count_days": 90, "loan_count_cap": 24,
 }
 
 # Reasons and caps that come from the alt detector. Players never see these (it would leak the risk score), so
@@ -48,7 +53,7 @@ FACTOR_LABELS = {
     "experience": "Experience", "stability": "Financial stability", "velocity": "Recent borrowing",
 }
 FACTOR_HINTS = {
-    "payment": "Repay on time. Late and defaulted loans hurt most, and recent loans count more than old ones.",
+    "payment": "Repay on time. Even a day late costs a lot; defaulted loans hurt most, and recent loans count more.",
     "utilisation": "Owing a small share of your limit looks safer than being maxed out.",
     "history": "Time helps: the longer you have been borrowing and playing, the better.",
     "experience": "Repaying several loans on time, to different lenders, builds trust.",
@@ -191,6 +196,8 @@ def compute_credit(db, uid, cfg, now=None, bets=0.0, risk=None, adjust=0, grace_
     lenders = set()
     owe = 0.0
     recent = running = 0
+    late_weight = 0.0   # loans repaid late, each faded by how long ago it was repaid
+    window_loans = 0    # loans taken in the last loan_count_days
     for l in loans:
         accepted = _dt(l["accepted_at"])
         due = _dt(l["due_at"]) or now
@@ -199,16 +206,22 @@ def compute_credit(db, uid, cfg, now=None, bets=0.0, risk=None, adjust=0, grace_
             running += 1
         if accepted and _days(now, accepted) <= 14:
             recent += 1
+        if accepted and _days(now, accepted) <= cfg["loan_count_days"]:
+            window_loans += 1
         size = min(1.5, math.log1p(l["principal"]) / math.log1p(100))
         if l["status"] == "repaid":
             closed = _dt(l["closed_at"]) or due
             late = max(0.0, _days(closed, due))
-            credit = 1.0 if late <= 0 else max(0.2, 1 - 0.1 * late)
+            if late <= 0 and l["late_fees"]:  # a late fee was charged, so it was late whatever the clock says
+                late = 1.0 / 24
+            # late at all is a big drop (half credit at most), and it keeps falling the later it was
+            credit = 1.0 if late <= 0 else max(0.05, 0.5 - 0.15 * late)
             when = closed
             if late <= 0:
                 ontime += 1
             else:
                 late_n += 1
+                late_weight += 0.5 ** (max(0.0, _days(now, closed)) / cfg["half_life"])
             linked = str(l["lender_id"]) in links
             repaid_vol += l["repaid"] * (0.2 if linked else 1.0)
             ontime_eff += (0.2 if linked else 1.0) if late <= 0 else 0.0
@@ -301,6 +314,16 @@ def compute_credit(db, uid, cfg, now=None, bets=0.0, risk=None, adjust=0, grace_
         lo, hi = cfg["thin_range"]
         score = min(hi, max(lo, score))
         caps.append("New borrower: no loan record yet, so the score stays in a middle band")
+    if late_weight > 0:
+        pen = min(cfg["late_penalty_cap"], cfg["late_penalty"] * late_weight)
+        if pen >= 0.5:
+            score -= pen
+            reasons.append((-round(pen), f"Repaid {late_n} loan(s) late"))
+    extra = max(0, window_loans - 1)
+    if extra:
+        pen = min(cfg["loan_count_cap"], cfg["loan_count_penalty"] * extra)
+        score -= pen
+        reasons.append((-round(pen), f"Took out {window_loans} loans in the last {cfg['loan_count_days']} days"))
     def cap(limit, text):
         nonlocal score
         if score > limit:

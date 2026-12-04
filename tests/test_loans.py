@@ -209,7 +209,7 @@ def shares(db, uid, outcome):
 
 def test_borrowing_limit_and_loan_count():
     db = _fresh_db()
-    ann, bob, rich = _user(db, "ann", balance=100000), _user(db, "bob"), _user(db, "rich", balance=10000)
+    ann, bob, rich = _user(db, "ann", balance=100000), _user(db, "bob", balance=0), _user(db, "rich", balance=10000)
     first = appmod.offer_loan(db, ann, "", 400, 0, 7)
     appmod.accept_loan(db, first, bob)
     assert appmod.credit_limit(db, bob) == (500.0, 400.0)           # the floor
@@ -219,9 +219,9 @@ def test_borrowing_limit_and_loan_count():
     ok = appmod.offer_loan(db, ann, "", 100, 0, 7)
     appmod.accept_loan(db, ok, bob)                                  # exactly the limit
 
-    appmod.accept_loan(db, too_much, rich)                           # half of 10,000 is well above the floor
-    mult = appmod.credit_limit_detail(db, rich)["multiplier"]        # the credit score scales the share-of-net-worth part
-    assert appmod.credit_limit(db, rich)[0] == pytest.approx(0.5 * (10200 - 200) * mult)
+    appmod.accept_loan(db, too_much, rich)                           # 7x 10,000 is well above the floor
+    mult = appmod.credit_limit_detail(db, rich)["multiplier"]        # the credit score scales the net-worth part
+    assert appmod.credit_limit(db, rich)[0] == pytest.approx(appmod.LOAN_CREDIT_RATIO * (10200 - 200) * mult)
 
     carl = _user(db, "carl", balance=100000)
     for _ in range(appmod.LOAN_MAX_ACTIVE):
@@ -241,7 +241,8 @@ def test_the_limit_counts_bets_and_ignores_money_you_are_owed():
     mid, (yes, no) = _market(db, 2, 300)                             # bets count, at their sell-now value
     appmod.execute_trade(db, bob, mid, yes, "buy", 900)
     worth_of_bets = sum(appmod.open_book_values(db)[bob].values())
-    assert appmod.credit_limit(db, bob)[0] == pytest.approx(max(500, 0.5 * (100 + worth_of_bets)))
+    mult = appmod.credit_limit_detail(db, bob)["multiplier"]
+    assert appmod.credit_limit(db, bob)[0] == pytest.approx(max(500, appmod.LOAN_CREDIT_RATIO * (100 + worth_of_bets) * mult))
 
 
 def test_cannot_lend_while_borrowing_or_borrow_with_offers_open():
@@ -501,7 +502,8 @@ def test_borrower_sees_the_overdue_banner_and_the_borrowing_room():
     bob = db.execute("SELECT id FROM users WHERE username = 'bob'").fetchone()[0]
     ann = _user(db, "ann")
     html = client.get("/loans").get_data(as_text=True)
-    assert "You can still borrow" in html and "Ⓜ500.00" in html and "Overdue loan." not in html
+    room = appmod.credit_limit(db, bob)[0]
+    assert "You can still borrow" in html and f"Ⓜ{room:,.2f}" in html and "Overdue loan." not in html
     lid = in_default_loan(db, ann, bob, amount=100)
     db.execute("UPDATE loans SET owed = 5000 WHERE id = ?", (lid,))                      # keeps the loan open after collection
     html = client.get("/loans").get_data(as_text=True)
