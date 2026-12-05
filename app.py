@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import math
@@ -96,11 +97,24 @@ LOAN_MAX_RATE = 100.0
 LOAN_MAX_DAYS = 30
 # Borrowing limits and what happens when a loan isn't paid back (see the loans section below).
 LOAN_CREDIT_FLOOR = 500.0   # anyone can owe at least this much in total...
-LOAN_CREDIT_RATIO = 7.0     # ...or this many times cash + bets - debts, whichever is more (times the credit multiplier)
+LOAN_CREDIT_RATIO = 5.0     # ...or this many times cash + bets - debts, whichever is more (times the credit multiplier)
 LOAN_MAX_ACTIVE = 5         # running loans as a borrower
 LOAN_GRACE_DAYS = 2         # after the due date, before lenders may sell or take over the borrower's bets
 LOAN_LATE_FEE = 0.10        # added to what's still owed when a loan goes past its due date, then again at the start of
                             # each further day it stays unpaid (compounding) until the grace period ends; goes to the lender
+# Weekly lottery: 3 distinct digits from 1..8 (336 globally unique codes per week), drawn Fridays at 2:45 PM.
+LOTTERY_DIGITS = "12345678"
+LOTTERY_LEN = 3
+LOTTERY_ALL_CODES = tuple("".join(p) for p in itertools.permutations(LOTTERY_DIGITS, LOTTERY_LEN))
+LOTTERY_TICKET_PRICE = 100.0
+LOTTERY_TICKET_BOOK_VALUE = 50.0  # each open ticket counts as Ⓜ50 in net worth / leaderboard until drawn
+LOTTERY_DEFAULT_POT = 2000.0
+LOTTERY_PRIZE_3_BOX = 1000.0      # all 3 numbers right, wrong order
+LOTTERY_PRIZE_SMALL = 100.0       # any 2 numbers in any order, or any 1 number in the exact right position
+LOTTERY_MAX_PER_USER = 100        # max tickets one player can buy in a single weekly draw
+LOTTERY_DRAW_WEEKDAY = 4          # Friday (Monday = 0)
+LOTTERY_DRAW_HOUR = 14            # 2:45 PM school time
+LOTTERY_DRAW_MINUTE = 45
 OWNER_USERNAME = os.environ.get("MAMS_OWNER", "Kaushik").strip()
 # Optional. When set, the owner account only gets owner powers once it has confirmed this email address, so if the
 # database is ever reset, whoever signs up first with the owner's username doesn't become owner.
@@ -338,6 +352,7 @@ NEW_COLUMNS = {
     # via: 'loan' marks shares handed from a borrower to their lender to pay off an overdue loan
     "trades": [("via", "TEXT"), ("side", "TEXT NOT NULL DEFAULT 'for'")],
     "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'")],
+    "lottery_draws": [("market_id", "INTEGER REFERENCES markets(id)")],
     # min_score: an offer only borrowers with at least this credit score may take
     "loans": [("min_score", "INTEGER"),
               # late_at: when the first late fee was added; penalty: all late fees so far; late_fees: how many
@@ -504,6 +519,77 @@ def mark_compound_late_fees(db):
                (now_str(),))
 
 
+def next_lottery_draw_dt(after=None):
+    """The next Friday at 2:45 PM school time strictly after `after`."""
+    ref = after or datetime.now()
+    days_ahead = (LOTTERY_DRAW_WEEKDAY - ref.weekday()) % 7
+    cand = (ref + timedelta(days=days_ahead)).replace(
+        hour=LOTTERY_DRAW_HOUR, minute=LOTTERY_DRAW_MINUTE, second=0, microsecond=0
+    )
+    if cand <= ref:
+        cand += timedelta(days=7)
+    return cand
+
+
+def _insert_lottery_market(db, draws_at):
+    """Create the weekly 'Will the lottery jackpot be won?' Yes/No market inside the caller's transaction (or standalone)."""
+    d = datetime.fromisoformat(draws_at)
+    question = f"Will the weekly lottery jackpot be won on {d.strftime('%b')} {d.day}?"
+    desc = ("Resolves YES if at least one ticket matches all 3 winning numbers in exact order "
+            "in this week's Friday 2:45 PM lottery draw.")
+    src = "The site's Weekly Lottery draw result."
+    otherwise = ("If nobody matches all 3 numbers in exact order (the pot rolls over), this resolves NO. "
+                 "Resolves automatically when the draw runs.")
+    b = market_b(2)
+    cur = db.execute(
+        "INSERT INTO markets (question, description, category, b, closes_at, created_by, created_at, "
+        "rules_source, rules_otherwise) VALUES (?, ?, 'Events', ?, ?, NULL, ?, ?, ?)",
+        (question, desc, b, draws_at, now_str(), src, otherwise),
+    )
+    mid = cur.lastrowid
+    # Start at ~20% YES / 80% NO (matches ~67/336 tickets/week) rather than 50/50.
+    init_yes = 0.20
+    no_seed = round(b * math.log((1.0 - init_yes) / init_yes), 2)
+    db.execute("INSERT INTO outcomes (market_id, label, shares, position) VALUES (?, 'Yes', 0.0, 0)", (mid,))
+    db.execute("INSERT INTO outcomes (market_id, label, shares, position) VALUES (?, 'No', ?, 1)", (mid, no_seed))
+    db.execute("INSERT INTO price_history (market_id, prices, created_at) VALUES (?, ?, ?)",
+               (mid, json.dumps([init_yes, round(1.0 - init_yes, 5)]), now_str()))
+    return mid
+
+
+def ensure_open_lottery_draw(db, starting_pot=None):
+    """Return the active open lottery draw, creating one (and its linked Yes/No market) if none exists."""
+    row = db.execute("SELECT * FROM lottery_draws WHERE status = 'open' ORDER BY id DESC LIMIT 1").fetchone()
+    if row is not None:
+        if row["market_id"] is None:
+            mid = _insert_lottery_market(db, row["draws_at"])
+            db.execute("UPDATE lottery_draws SET market_id = ? WHERE id = ?", (mid, row["id"]))
+            row = db.execute("SELECT * FROM lottery_draws WHERE id = ?", (row["id"],)).fetchone()
+        return row
+    pot = LOTTERY_DEFAULT_POT if starting_pot is None else max(0.0, cents(starting_pot))
+    now = now_str()
+    draws_at = next_lottery_draw_dt().strftime("%Y-%m-%d %H:%M:%S")
+    mid = _insert_lottery_market(db, draws_at)
+    cur = db.execute(
+        "INSERT INTO lottery_draws (opens_at, draws_at, status, pot, market_id) VALUES (?, ?, 'open', ?, ?)",
+        (now, draws_at, pot, mid),
+    )
+    return db.execute("SELECT * FROM lottery_draws WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def add_to_lottery_pot(db, amount, source="fee"):
+    """Add `amount` to the active lottery draw's pot. Call inside a transaction (or standalone)."""
+    amt = cents(amount)
+    if amt < 0.01:
+        return
+    draw = ensure_open_lottery_draw(db)
+    col = "ticket_sales" if source == "ticket" else ("admin_adjust" if source == "admin" else "fee_inflows")
+    db.execute(
+        f"UPDATE lottery_draws SET pot = ROUND(pot + ?, 2), {col} = ROUND({col} + ?, 2) WHERE id = ?",
+        (amt, amt, draw["id"]),
+    )
+
+
 def init_db():
     db = connect()
     with open(os.path.join(BASE_DIR, "schema.sql")) as f:
@@ -516,6 +602,7 @@ def init_db():
     deepen_liquidity(db)
     backfill_activity(db)
     shorten_dispute_windows(db)
+    ensure_open_lottery_draw(db)
     db.close()
 
 
@@ -1201,7 +1288,8 @@ def net_worths(db):
         "SELECT (SELECT MAX(id) FROM trades), (SELECT MAX(id) FROM activity), "
         "(SELECT COUNT(*) FROM users), (SELECT ROUND(SUM(balance), 2) FROM users), "
         "(SELECT COUNT(*) FROM loans), (SELECT ROUND(SUM(owed + principal), 2) FROM loans "
-        "WHERE status IN ('offered', 'active')), (SELECT COUNT(*) FROM markets WHERE status = 'open')").fetchone())
+        "WHERE status IN ('offered', 'active')), (SELECT COUNT(*) FROM markets WHERE status = 'open'), "
+        "(SELECT COUNT(*) FROM lottery_tickets WHERE status = 'open')").fetchone())
     with _net_worth_lock:
         hit = _net_worth_cache.get("v")
         if hit and hit[0] == version and time.time() - hit[1] < NET_WORTH_TTL:
@@ -1225,6 +1313,9 @@ def _compute_net_worths(db):
         else:
             worth[l["lender_id"]] = worth.get(l["lender_id"], 0) + l["owed"]
             worth[l["borrower_id"]] = worth.get(l["borrower_id"], 0) - l["owed"]
+    # open (un-evaluated) lottery tickets count as Ⓜ50 each in net worth / leaderboard
+    for r in db.execute("SELECT user_id, COUNT(*) AS n FROM lottery_tickets WHERE status = 'open' GROUP BY user_id"):
+        worth[r["user_id"]] = worth.get(r["user_id"], 0) + r["n"] * LOTTERY_TICKET_BOOK_VALUE
     return worth
 
 
@@ -1323,13 +1414,8 @@ def leftover_and_weights(db, market_id, outcome_id, extra=None):
 
 
 def estimated_bonus(db, market_id, outcome_id, user_id, extra=None):
-    """If this outcome won right now, roughly what this user's share of the leftover pot would be. It's computed
-    exactly like the real payout, but changes with every trade. Pass `extra` to include a bet not yet placed."""
-    leftover, weights = leftover_and_weights(db, market_id, outcome_id, extra)
-    total = sum(weights.values())
-    if leftover < 0.01 or user_id not in weights:
-        return 0.0
-    return math.floor(leftover * weights[user_id] / total * 100) / 100
+    """Leftover market pots now go into the weekly lottery pot rather than individual winner bonuses."""
+    return 0.0
 
 
 def trade_block_reason(db, user_id, market_id):
@@ -1751,6 +1837,8 @@ def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=Non
                 if payee:
                     db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (s_late, payee))
                     log_activity(db, payee, "earning", s_late, m, f"Late trading fee from {user['username']}")
+                else:
+                    add_to_lottery_pot(db, s_late, "fee")
             set_position(db, user_id, outcome_id, new_s, new_c, side=s_side)
             db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?)", (user_id, market_id, outcome_id, s_side, -s_shares, -s_coins, now))
@@ -1786,6 +1874,8 @@ def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=Non
                 if payee:
                     db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (b_late, payee))
                     log_activity(db, payee, "earning", b_late, m, f"Late trading fee from {user['username']}")
+                else:
+                    add_to_lottery_pot(db, b_late, "fee")
             set_position(db, user_id, outcome_id, new_s, new_c, side=b_side)
             db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?)", (user_id, market_id, outcome_id, b_side, b_shares, b_coins, now))
@@ -2138,6 +2228,8 @@ def _try_fill_limit_order(db, m, outs, idx, order):
         if payee:
             db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (late, payee))
             log_activity(db, payee, "earning", late, m, f"Late trading fee from {user['username']}")
+        else:
+            add_to_lottery_pot(db, late, "fee")
     set_position(db, uid, outcome_id, new_shares, new_cost, side=side)
     db.execute("INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
                "VALUES (?, ?, ?, ?, ?, ?, ?, 'limit')",
@@ -2348,20 +2440,12 @@ def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False)
             lbl = side_label(outs[w["outcome_id"]], w["side"])
             log_activity(db, w["user_id"], "payout", w["shares"], m,
                          f"Won: {w['shares']:,.2f} “{lbl}” shares paid Ⓜ1 each")
-        # Whatever is left in the pot after paying Ⓜ1 per winning share goes to the winners in proportion to their
-        # unhedged winning shares (see leftover_and_weights). If the pot is short, the house covers the gap.
-        # Positions aren't changed by paying out, so computing this after the Ⓜ1 payments above is fine.
-        leftover, weights = leftover_and_weights(db, market_id, outcome_id)
-        total_weight = sum(weights.values())
+        # Whatever is left in the pot after paying Ⓜ1 per winning share goes into the weekly lottery pot.
+        leftover, _weights = leftover_and_weights(db, market_id, outcome_id)
         leftover_paid = 0.0
-        if leftover >= 0.01 and total_weight > EPS:
-            for uid, weight in weights.items():
-                cut = math.floor(leftover * weight / total_weight * 100) / 100
-                if cut >= 0.01:
-                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (cut, uid))
-                    log_activity(db, uid, "payout", cut, m,
-                                 f"Bonus: your share of the Ⓜ{leftover:,.2f} left in the pot")
-                    leftover_paid += cut
+        if leftover >= 0.01:
+            add_to_lottery_pot(db, leftover, "fee")
+            leftover_paid = cents(leftover)
         for p in db.execute("SELECT p.user_id, p.shares, p.outcome_id, p.side FROM positions p JOIN outcomes o "
                             "ON o.id = p.outcome_id WHERE o.market_id = ? AND p.shares > 1e-9 AND "
                             "((p.side = 'for' AND p.outcome_id != ?) OR (p.side = 'against' AND p.outcome_id = ?))",
@@ -2501,6 +2585,7 @@ def delete_market(db, market_id):
         db.execute("DELETE FROM positions WHERE outcome_id IN (SELECT id FROM outcomes WHERE market_id = ?)",
                    (market_id,))
         db.execute("UPDATE proposals SET market_id = NULL WHERE market_id = ?", (market_id,))
+        db.execute("UPDATE lottery_draws SET market_id = NULL WHERE market_id = ?", (market_id,))
         for table in ("limit_orders", "trades", "price_history", "comments", "market_blocks", "market_entries",
                       "disputes", "clarifications", "outcomes"):
             db.execute(f"DELETE FROM {table} WHERE market_id = ?", (market_id,))
@@ -2568,6 +2653,7 @@ def load_user_and_check_csrf():
         collect_overdue_loans(get_db())
         maybe_check_stocks(get_db())
         settle_black_friday(get_db())
+        settle_due_lottery(get_db())
     if request.method == "POST":
         token = request.form.get("csrf_token", "")
         if not token or not secrets.compare_digest(token, session.get("_csrf", "")):
@@ -2898,6 +2984,9 @@ AUDIT_ACTIONS = {
     "credit.limit": "Set or cleared a borrowing limit override",
     "credit.recompute": "Recomputed every credit score",
     "credit.config": "Changed the credit score model",
+    "lottery.adjust_pot": "Adjusted the weekly lottery pot",
+    "lottery.cancel_ticket": "Cancelled and refunded a lottery ticket",
+    "lottery.draw_early": "Ran the weekly lottery draw early",
 }
 
 
@@ -2977,6 +3066,7 @@ def inject_globals():
             "loan_alerts": loan_alerts,
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
             "announcement": get_setting(get_db(), "announcement"),
+            "lottery_banner": get_setting(get_db(), "lottery_banner"),
             "celebrate": session.pop("celebrate", None),
             "owner_id": g.get("owner_id"), "is_owner": is_owner(),
             "CURRENCY": CURRENCY, "DAILY_BONUS": DAILY_BONUS, "CATEGORIES": CATEGORIES,
@@ -3855,11 +3945,22 @@ def market(mid):
     creator = creator_name(db, m)
     my_entry_fee = entry_fee_due(db, m, g.user["id"]) if g.user else (ENTRY_FEE if creator else 0.0)
     pick = request.args.get("pick", type=int)
+    lottery_info = None
+    ld = db.execute("SELECT * FROM lottery_draws WHERE market_id = ? LIMIT 1", (mid,)).fetchone()
+    if ld is not None:
+        ld_sold = db.execute(
+            "SELECT COUNT(*) FROM lottery_tickets WHERE draw_id = ? AND status != 'cancelled'", (ld["id"],)
+        ).fetchone()[0]
+        lottery_info = {
+            "draw": ld, "sold": ld_sold, "total": len(LOTTERY_ALL_CODES),
+            "pct": ld_sold / len(LOTTERY_ALL_CODES) * 100.0,
+            "code": format_lottery_code(ld["winning_code"]) if ld["winning_code"] else "",
+        }
     return render_template("market.html", b=b, history=history, trades=trades, comments=comments,
                            trend=trend, pick=pick if pick in {o["id"] for o in b["outcomes"]} else None,
                            my_positions=my_positions, my_limit_orders=my_limit_orders, block_reason=block_reason,
                            holders=holders, holder_count=len({x["user_id"] for h in holders for x in h["people"]}),
-                           creator=creator, my_entry_fee=my_entry_fee,
+                           creator=creator, my_entry_fee=my_entry_fee, lottery_info=lottery_info,
                            late_t=late_multiplier(m) if b["state"] == "open" else 0.0,
                            blocked=blocked, all_users=all_users, clarifications=clarifications,
                            disputes=disputes, proposer=proposer, can_dispute=can_dispute,
@@ -4186,7 +4287,7 @@ ACTIVITY_FILTERS = {
     "trades": ("buy", "sell"),
     "results": ("payout", "loss", "refund"),
     "fees": ("fee", "earning"),
-    "other": ("signup", "bonus", "admin", "loan"),
+    "other": ("signup", "bonus", "admin", "loan", "lottery"),
 }
 
 
@@ -4281,6 +4382,522 @@ def leaderboard():
                      for u in users if u["email_verified"] or counts.get(u["id"], 0)}
     board = sorted(board_by_name.values(), key=lambda x: -x["worth"])
     return render_template("leaderboard.html", board=board, LOAN_GRACE_DAYS=LOAN_GRACE_DAYS)
+
+
+# ---------------------------------------------------------------- weekly lottery
+
+def format_lottery_code(code):
+    """'472' -> '4 – 7 – 2'."""
+    return " – ".join(list(str(code or "")))
+
+
+def score_lottery_ticket(code, winning_code):
+    """Score a 3-digit ticket against `winning_code` (3 distinct digits from 1..8).
+    Returns (tier, fixed_payout):
+      - 'jackpot':   all 3 in exact order (jackpot pool calculated from remaining pot)
+      - 'match1000': all 3 right numbers, wrong order -> Ⓜ1,000
+      - 'match100':  any 2 numbers in any order OR any 1 number in exact position -> Ⓜ100
+      - 'none':      no prize -> Ⓜ0
+    """
+    if code == winning_code:
+        return "jackpot", 0.0
+    if set(code) == set(winning_code):
+        return "match1000", LOTTERY_PRIZE_3_BOX
+    if len(set(code) & set(winning_code)) == 2 or any(a == b for a, b in zip(code, winning_code)):
+        return "match100", LOTTERY_PRIZE_SMALL
+    return "none", 0.0
+
+
+def buy_lottery_tickets(db, user_id, count):
+    """Purchase `count` globally unique random 3-digit lottery tickets (Ⓜ100 each) for the current weekly draw.
+    Returns list of assigned 3-char codes. Raises TradeError on invalid/disallowed purchase."""
+    if not isinstance(count, int) or count < 1:
+        raise TradeError("Choose at least 1 ticket.")
+    if count > LOTTERY_MAX_PER_USER:
+        raise TradeError(f"You can buy at most {LOTTERY_MAX_PER_USER} tickets per week.")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        block = overdue_block(db, user_id)
+        if block:
+            raise TradeError(block)
+        draw = ensure_open_lottery_draw(db)
+        if draw["draws_at"] <= now_str():
+            raise TradeError("This week's draw is settling right now. Reload in a moment for next week's draw.")
+        mine = db.execute(
+            "SELECT COUNT(*) FROM lottery_tickets WHERE draw_id = ? AND user_id = ? AND status = 'open'",
+            (draw["id"], user_id),
+        ).fetchone()[0]
+        if mine + count > LOTTERY_MAX_PER_USER:
+            left_user = max(0, LOTTERY_MAX_PER_USER - mine)
+            raise TradeError(
+                f"You can hold at most {LOTTERY_MAX_PER_USER} tickets per week "
+                + (f"(you can buy {left_user} more)." if left_user else "(you've reached this week's limit).")
+            )
+        taken = {
+            r["code"]
+            for r in db.execute(
+                "SELECT code FROM lottery_tickets WHERE draw_id = ? AND status != 'cancelled'",
+                (draw["id"],),
+            )
+        }
+        available = [c for c in LOTTERY_ALL_CODES if c not in taken]
+        if not available:
+            raise TradeError(f"All {len(LOTTERY_ALL_CODES)} tickets for this week's lottery are sold out!")
+        if count > len(available):
+            raise TradeError(f"Only {len(available)} ticket{'s' if len(available) != 1 else ''} left for this week's draw.")
+
+        total_cost = cents(count * LOTTERY_TICKET_PRICE)
+        cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
+        if cash + EPS < total_cost:
+            raise TradeError(f"You need Ⓜ{total_cost:,.2f} for {count} ticket{'s' if count != 1 else ''}, but have Ⓜ{cash:,.2f}.")
+        owed = db.execute(
+            "SELECT COALESCE(SUM(owed), 0) FROM loans WHERE status = 'active' AND borrower_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+        own_cash = max(0.0, cents(cash - owed))
+        if own_cash + EPS < total_cost:
+            raise TradeError(
+                f"You can't buy lottery tickets with borrowed money (you have Ⓜ{own_cash:,.2f} of your own cash available)."
+            )
+
+        codes = secrets.SystemRandom().sample(available, count)
+        now = now_str()
+        db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (total_cost, user_id))
+        for code in codes:
+            db.execute(
+                "INSERT INTO lottery_tickets (draw_id, user_id, code, price, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'open', ?)",
+                (draw["id"], user_id, code, LOTTERY_TICKET_PRICE, now),
+            )
+        add_to_lottery_pot(db, total_cost, "ticket")
+        shown = ", ".join(format_lottery_code(c) for c in codes[:5]) + (f" (+{count - 5} more)" if count > 5 else "")
+        log_activity(db, user_id, "lottery", -total_cost, None,
+                     f"Bought {count} lottery ticket{'s' if count != 1 else ''}: {shown}")
+        db.execute("COMMIT")
+        return codes
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def settle_due_lottery(db, force_draw_id=None, winning_code=None):
+    """Settle any open lottery draw whose Friday 2:45 PM draw time has passed. Safe to call on every request."""
+    if force_draw_id is None:
+        due = db.execute(
+            "SELECT id FROM lottery_draws WHERE status = 'open' AND draws_at <= ? LIMIT 1",
+            (now_str(),),
+        ).fetchone()
+        if due is None:
+            return None
+        target_id = due["id"]
+    else:
+        target_id = force_draw_id
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        draw = db.execute("SELECT * FROM lottery_draws WHERE id = ? AND status = 'open'", (target_id,)).fetchone()
+        if draw is None or (force_draw_id is None and draw["draws_at"] > now_str()):
+            db.execute("ROLLBACK")
+            return None
+        w_code = winning_code if (winning_code in LOTTERY_ALL_CODES) else secrets.choice(LOTTERY_ALL_CODES)
+        tickets = db.execute(
+            "SELECT t.*, u.username FROM lottery_tickets t JOIN users u ON u.id = t.user_id "
+            "WHERE t.draw_id = ? AND t.status = 'open' ORDER BY t.id",
+            (draw["id"],),
+        ).fetchall()
+
+        scored = []
+        jackpot_tickets = []
+        other_paid = 0.0
+        for t in tickets:
+            tier, fixed = score_lottery_ticket(t["code"], w_code)
+            scored.append((t, tier, fixed))
+            if tier == "jackpot":
+                jackpot_tickets.append(t)
+            else:
+                other_paid = cents(other_paid + fixed)
+
+        remaining = cents(draw["pot"] - other_paid)
+        jackpot_paid = 0.0
+        winner_names = []
+        if jackpot_tickets:
+            jackpot_pool = max(LOTTERY_DEFAULT_POT, remaining)
+            each = floor_cents(jackpot_pool / len(jackpot_tickets))
+            jackpot_paid = cents(each * len(jackpot_tickets))
+            next_pot = LOTTERY_DEFAULT_POT
+        else:
+            each = 0.0
+            next_pot = max(LOTTERY_DEFAULT_POT, remaining)
+
+        # Pay Ⓜ1,000 and Ⓜ100 prizes first, before paying the Jackpot winner(s).
+        non_jackpot = [(t, tier, fixed) for t, tier, fixed in scored if tier != "jackpot"]
+        jackpot_only = [(t, tier, fixed) for t, tier, fixed in scored if tier == "jackpot"]
+
+        for t, tier, fixed in non_jackpot:
+            db.execute(
+                "UPDATE lottery_tickets SET status = 'drawn', tier = ?, payout = ? WHERE id = ?",
+                (tier, fixed, t["id"]),
+            )
+            if fixed > 0:
+                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (fixed, t["user_id"]))
+                if tier == "match1000":
+                    detail = f"Lottery win (all 3 numbers, any order): {format_lottery_code(t['code'])} vs {format_lottery_code(w_code)}"
+                else:
+                    detail = f"Lottery win (2 numbers or 1 exact spot): {format_lottery_code(t['code'])} vs {format_lottery_code(w_code)}"
+                log_activity(db, t["user_id"], "lottery", fixed, None, detail)
+
+        for t, tier, _fixed in jackpot_only:
+            db.execute(
+                "UPDATE lottery_tickets SET status = 'drawn', tier = ?, payout = ? WHERE id = ?",
+                (tier, each, t["id"]),
+            )
+            if each > 0:
+                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (each, t["user_id"]))
+                winner_names.append(t["username"])
+                detail = f"Lottery JACKPOT! Ticket {format_lottery_code(t['code'])} matched {format_lottery_code(w_code)}"
+                log_activity(db, t["user_id"], "lottery", each, None, detail)
+
+        now = now_str()
+        w_label = ", ".join(winner_names)
+        db.execute(
+            "UPDATE lottery_draws SET status = 'drawn', winning_code = ?, jackpot_paid = ?, other_paid = ?, "
+            "winner_name = ?, drawn_at = ? WHERE id = ?",
+            (w_code, jackpot_paid, other_paid, w_label, now, draw["id"]),
+        )
+        if jackpot_tickets:
+            banner = f"🎉 {w_label} won the Ⓜ{jackpot_paid:,.2f} weekly lottery jackpot with {format_lottery_code(w_code)}!"
+            set_setting(db, "lottery_banner", banner)
+        else:
+            set_setting(db, "lottery_banner", "")
+
+        next_draws_at = next_lottery_draw_dt().strftime("%Y-%m-%d %H:%M:%S")
+        next_mid = _insert_lottery_market(db, next_draws_at)
+        db.execute(
+            "INSERT INTO lottery_draws (opens_at, draws_at, status, pot, market_id) VALUES (?, ?, 'open', ?, ?)",
+            (now, next_draws_at, next_pot, next_mid),
+        )
+        db.execute("COMMIT")
+        # Auto-resolve this draw's linked Yes/No market (any leftover LMSR pot flows into next week's pot!).
+        if draw["market_id"] is not None:
+            lm = db.execute("SELECT status FROM markets WHERE id = ?", (draw["market_id"],)).fetchone()
+            if lm is not None and lm["status"] == "open":
+                outs = get_outcomes(db, draw["market_id"])
+                if len(outs) >= 2:
+                    win_oid = outs[0]["id"] if jackpot_tickets else outs[1]["id"]
+                    try:
+                        resolve_market(db, draw["market_id"], win_oid)
+                    except TradeError:
+                        pass
+        return {"draw_id": draw["id"], "winning_code": w_code, "jackpot_paid": jackpot_paid,
+                "other_paid": other_paid, "winners": winner_names, "next_pot": next_pot,
+                "market_id": draw["market_id"]}
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def adjust_lottery_pot(db, amount, reason=""):
+    """Admin: add to or subtract from the active lottery draw's pot (can go below Ⓜ2,000, floored at Ⓜ0)."""
+    amt = cents(amount)
+    if not math.isfinite(amt) or amt == 0 or abs(amt) > 1_000_000:
+        raise TradeError("Enter a non-zero adjustment up to ±1,000,000.")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        draw = ensure_open_lottery_draw(db)
+        before = draw["pot"]
+        after = max(0.0, cents(before + amt))
+        delta = cents(after - before)
+        db.execute(
+            "UPDATE lottery_draws SET pot = ?, admin_adjust = ROUND(admin_adjust + ?, 2) WHERE id = ?",
+            (after, delta, draw["id"]),
+        )
+        db.execute("COMMIT")
+        return draw["id"], before, after, delta
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def sell_lottery_ticket(db, user_id, ticket_id):
+    """Player sells back one of their open lottery tickets for Ⓜ50 (LOTTERY_TICKET_BOOK_VALUE),
+    freeing its 3-digit code back into the weekly pool and removing Ⓜ50 from the active pot."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        t = db.execute(
+            "SELECT * FROM lottery_tickets WHERE id = ? AND user_id = ? AND status = 'open'",
+            (ticket_id, user_id),
+        ).fetchone()
+        if t is None:
+            raise TradeError("That open lottery ticket wasn't found.")
+        draw = db.execute("SELECT * FROM lottery_draws WHERE id = ? AND status = 'open'", (t["draw_id"],)).fetchone()
+        if draw is None or draw["draws_at"] <= now_str():
+            raise TradeError("This week's draw is already closed.")
+        payout = cents(LOTTERY_TICKET_BOOK_VALUE)
+        db.execute("UPDATE lottery_tickets SET status = 'cancelled' WHERE id = ?", (ticket_id,))
+        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (payout, user_id))
+        log_activity(db, user_id, "lottery", payout, None,
+                     f"Sold lottery ticket {format_lottery_code(t['code'])} for Ⓜ{payout:,.2f}")
+        new_pot = max(0.0, cents(draw["pot"] - payout))
+        new_sales = max(0.0, cents(draw["ticket_sales"] - payout))
+        db.execute("UPDATE lottery_draws SET pot = ?, ticket_sales = ? WHERE id = ?", (new_pot, new_sales, draw["id"]))
+        db.execute("COMMIT")
+        return t, payout
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def sell_lottery_tickets_bulk(db, user_id, ticket_ids=None):
+    """Sell multiple (or all, when ticket_ids is None) of a player's open lottery tickets for Ⓜ50 each."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        draw = ensure_open_lottery_draw(db)
+        if draw["draws_at"] <= now_str():
+            raise TradeError("This week's draw is already closed.")
+        if ticket_ids is None:
+            rows = db.execute(
+                "SELECT * FROM lottery_tickets WHERE draw_id = ? AND user_id = ? AND status = 'open' ORDER BY id",
+                (draw["id"], user_id),
+            ).fetchall()
+        else:
+            ids = [int(i) for i in dict.fromkeys(ticket_ids)]
+            if not ids:
+                raise TradeError("Select at least one open ticket to sell.")
+            marks = ",".join("?" * len(ids))
+            rows = db.execute(
+                f"SELECT * FROM lottery_tickets WHERE draw_id = ? AND user_id = ? AND status = 'open' AND id IN ({marks}) ORDER BY id",
+                [draw["id"], user_id, *ids],
+            ).fetchall()
+        if not rows:
+            raise TradeError("No matching open lottery tickets found to sell.")
+        count = len(rows)
+        total_payout = cents(count * LOTTERY_TICKET_BOOK_VALUE)
+        marks = ",".join("?" * count)
+        db.execute(f"UPDATE lottery_tickets SET status = 'cancelled' WHERE id IN ({marks})", [r["id"] for r in rows])
+        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (total_payout, user_id))
+        shown = ", ".join(format_lottery_code(r["code"]) for r in rows[:5]) + (f" (+{count - 5} more)" if count > 5 else "")
+        log_activity(db, user_id, "lottery", total_payout, None,
+                     f"Sold {count} lottery ticket{'s' if count != 1 else ''} for Ⓜ{total_payout:,.2f}: {shown}")
+        new_pot = max(0.0, cents(draw["pot"] - total_payout))
+        new_sales = max(0.0, cents(draw["ticket_sales"] - total_payout))
+        db.execute("UPDATE lottery_draws SET pot = ?, ticket_sales = ? WHERE id = ?", (new_pot, new_sales, draw["id"]))
+        db.execute("COMMIT")
+        return rows, total_payout
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def cancel_lottery_ticket(db, ticket_id):
+    """Admin: cancel an open lottery ticket, refunding Ⓜ100 to the player and removing Ⓜ100 from the pot."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        t = db.execute(
+            "SELECT t.*, u.username FROM lottery_tickets t JOIN users u ON u.id = t.user_id WHERE t.id = ?",
+            (ticket_id,),
+        ).fetchone()
+        if t is None or t["status"] != "open":
+            raise TradeError("Only open tickets from the current draw can be cancelled.")
+        draw = db.execute("SELECT * FROM lottery_draws WHERE id = ? AND status = 'open'", (t["draw_id"],)).fetchone()
+        if draw is None:
+            raise TradeError("That draw has already been evaluated.")
+        refund = cents(t["price"])
+        db.execute("UPDATE lottery_tickets SET status = 'cancelled' WHERE id = ?", (ticket_id,))
+        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (refund, t["user_id"]))
+        log_activity(db, t["user_id"], "lottery", refund, None,
+                     f"Lottery ticket {format_lottery_code(t['code'])} cancelled and refunded by an admin")
+        new_pot = max(0.0, cents(draw["pot"] - refund))
+        new_sales = max(0.0, cents(draw["ticket_sales"] - refund))
+        db.execute("UPDATE lottery_draws SET pot = ?, ticket_sales = ? WHERE id = ?", (new_pot, new_sales, draw["id"]))
+        db.execute("COMMIT")
+        return t
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+@app.get("/lottery")
+def lottery():
+    db = get_db()
+    draw = ensure_open_lottery_draw(db)
+    sold = db.execute(
+        "SELECT COUNT(*) FROM lottery_tickets WHERE draw_id = ? AND status = 'open'",
+        (draw["id"],),
+    ).fetchone()[0]
+    total_codes = len(LOTTERY_ALL_CODES)
+    remaining = max(0, total_codes - sold)
+    my_tickets = []
+    my_own_cash = 0.0
+    if g.user:
+        my_tickets = db.execute(
+            "SELECT * FROM lottery_tickets WHERE draw_id = ? AND user_id = ? AND status = 'open' ORDER BY id DESC",
+            (draw["id"], g.user["id"]),
+        ).fetchall()
+        owed = db.execute(
+            "SELECT COALESCE(SUM(owed), 0) FROM loans WHERE status = 'active' AND borrower_id = ?",
+            (g.user["id"],),
+        ).fetchone()[0]
+        my_own_cash = max(0.0, cents(g.user["balance"] - owed))
+
+    last_draw = db.execute(
+        "SELECT * FROM lottery_draws WHERE status = 'drawn' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    last_my_tickets = []
+    last_winners = []
+    if last_draw:
+        last_winners = db.execute(
+            "SELECT t.*, u.username FROM lottery_tickets t JOIN users u ON u.id = t.user_id "
+            "WHERE t.draw_id = ? AND t.payout > 0 ORDER BY t.payout DESC, t.id ASC",
+            (last_draw["id"],),
+        ).fetchall()
+        if g.user:
+            last_my_tickets = db.execute(
+                "SELECT * FROM lottery_tickets WHERE draw_id = ? AND user_id = ? AND status = 'drawn' "
+                "ORDER BY payout DESC, id DESC",
+                (last_draw["id"], g.user["id"]),
+            ).fetchall()
+
+    past_draws = db.execute(
+        "SELECT * FROM lottery_draws WHERE status = 'drawn' ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    admin_tickets = []
+    if g.user and g.user["is_admin"]:
+        admin_tickets = db.execute(
+            "SELECT t.*, u.username FROM lottery_tickets t JOIN users u ON u.id = t.user_id "
+            "WHERE t.draw_id = ? AND t.status = 'open' ORDER BY t.id DESC",
+            (draw["id"],),
+        ).fetchall()
+
+    max_buy_now = 0
+    if g.user:
+        user_room = max(0, LOTTERY_MAX_PER_USER - len(my_tickets))
+        cash_room = int(my_own_cash // LOTTERY_TICKET_PRICE)
+        max_buy_now = min(remaining, user_room, cash_room)
+
+    return render_template(
+        "lottery.html",
+        draw=draw,
+        sold=sold,
+        total_codes=total_codes,
+        remaining=remaining,
+        my_tickets=my_tickets,
+        my_own_cash=my_own_cash,
+        max_buy_now=max_buy_now,
+        last_draw=last_draw,
+        last_my_tickets=last_my_tickets,
+        last_winners=last_winners,
+        past_draws=past_draws,
+        admin_tickets=admin_tickets,
+        fmt_code=format_lottery_code,
+        LOTTERY_TICKET_PRICE=LOTTERY_TICKET_PRICE,
+        LOTTERY_TICKET_BOOK_VALUE=LOTTERY_TICKET_BOOK_VALUE,
+        LOTTERY_DEFAULT_POT=LOTTERY_DEFAULT_POT,
+        LOTTERY_PRIZE_3_BOX=LOTTERY_PRIZE_3_BOX,
+        LOTTERY_PRIZE_SMALL=LOTTERY_PRIZE_SMALL,
+        LOTTERY_MAX_PER_USER=LOTTERY_MAX_PER_USER,
+        overdue_message=overdue_block(db, g.user["id"]) if g.user else None,
+    )
+
+
+@app.post("/lottery/buy")
+@login_required
+def lottery_buy():
+    if rate_limited(("lottery-buy", g.user["id"]), 30, 60):
+        flash("You're buying tickets too fast. Wait a moment and try again.", "error")
+        return redirect(url_for("lottery"))
+    try:
+        count = int(request.form.get("count", "1"))
+    except ValueError:
+        flash("Enter a whole number of tickets.", "error")
+        return redirect(url_for("lottery"))
+    try:
+        codes = buy_lottery_tickets(get_db(), g.user["id"], count)
+        shown = ", ".join(format_lottery_code(c) for c in codes[:5]) + (f" (+{len(codes) - 5} more)" if len(codes) > 5 else "")
+        flash(f"Bought {len(codes)} lottery ticket{'s' if len(codes) != 1 else ''} for Ⓜ{len(codes) * LOTTERY_TICKET_PRICE:,.0f}: {shown}.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("lottery"))
+
+
+@app.post("/lottery/tickets/<int:tid>/sell")
+@login_required
+def lottery_sell_ticket(tid):
+    try:
+        t, payout = sell_lottery_ticket(get_db(), g.user["id"], tid)
+        flash(f"Sold ticket {format_lottery_code(t['code'])} back for Ⓜ{payout:,.2f}.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("lottery"))
+
+
+@app.post("/lottery/tickets/sell-bulk")
+@login_required
+def lottery_sell_bulk():
+    mode = request.form.get("mode", "")
+    try:
+        if mode == "all":
+            rows, payout = sell_lottery_tickets_bulk(get_db(), g.user["id"], None)
+        else:
+            raw_ids = [int(x) for x in request.form.getlist("ticket_ids") if x.isdigit()]
+            rows, payout = sell_lottery_tickets_bulk(get_db(), g.user["id"], raw_ids)
+        flash(f"Sold {len(rows)} lottery ticket{'s' if len(rows) != 1 else ''} back for Ⓜ{payout:,.2f}.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("lottery"))
+
+
+@app.post("/admin/lottery/draw")
+@admin_required
+def admin_lottery_draw():
+    db = get_db()
+    draw = ensure_open_lottery_draw(db)
+    res = settle_due_lottery(db, force_draw_id=draw["id"])
+    if res is None:
+        flash("No open lottery draw to evaluate.", "error")
+        return redirect(url_for("lottery"))
+    code_txt = format_lottery_code(res["winning_code"])
+    detail = (f"Winning number {code_txt}; "
+              + (f"jackpot won by {', '.join(res['winners'])} (Ⓜ{res['jackpot_paid']:,.2f})"
+                 if res["winners"] else f"no jackpot winner (rolled over to Ⓜ{res['next_pot']:,.2f})")
+              + f"; other prizes Ⓜ{res['other_paid']:,.2f}")
+    log_audit("lottery.draw_early", "site", res["draw_id"], f"Lottery draw #{res['draw_id']}", detail)
+    flash(f"Draw complete! Winning number: {code_txt}. " + (
+        f"🎉 Jackpot won by {', '.join(res['winners'])} (Ⓜ{res['jackpot_paid']:,.2f})!"
+        if res["winners"] else f"No jackpot winner — next week's pot starts at Ⓜ{res['next_pot']:,.2f}."
+    ), "success")
+    return redirect(url_for("lottery") + "#last-week")
+
+
+@app.post("/admin/lottery/adjust")
+@admin_required
+def admin_lottery_adjust():
+    try:
+        amount = float(request.form.get("amount", ""))
+    except ValueError:
+        flash("Enter a valid adjustment amount.", "error")
+        return redirect(url_for("lottery") + "#admin-lottery")
+    reason = request.form.get("reason", "").strip()[:200]
+    try:
+        draw_id, before, after, delta = adjust_lottery_pot(get_db(), amount, reason)
+        log_audit("lottery.adjust_pot", "site", draw_id, f"Lottery draw #{draw_id}",
+                  f"{delta:+,.2f} (Ⓜ{before:,.2f} → Ⓜ{after:,.2f})" + (f": {reason}" if reason else ""))
+        flash(f"Lottery pot adjusted by {delta:+,.2f} (now Ⓜ{after:,.2f}).", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("lottery") + "#admin-lottery")
+
+
+@app.post("/admin/lottery/tickets/<int:tid>/cancel")
+@admin_required
+def admin_lottery_cancel_ticket(tid):
+    try:
+        t = cancel_lottery_ticket(get_db(), tid)
+        log_audit("lottery.cancel_ticket", "user", t["user_id"], t["username"],
+                  f"Draw #{t['draw_id']}, ticket {format_lottery_code(t['code'])}, refunded Ⓜ{t['price']:,.2f}")
+        flash(f"Cancelled {t['username']}'s ticket ({format_lottery_code(t['code'])}) and refunded Ⓜ{t['price']:,.2f}.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("lottery") + "#admin-lottery")
 
 
 # ---------------------------------------------------------------- loans between players
@@ -6031,7 +6648,7 @@ def delete_account(db, user_id):
         for r in db.execute("SELECT DISTINCT market_id FROM trades WHERE user_id = ? ORDER BY market_id",
                             (user_id,)).fetchall():
             reversed_total += refund_user_in_market(db, user_id, r["market_id"], "Refund (account deleted)")
-        for table in ("limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
+        for table in ("lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
                       "activity", "comment_mutes", "trade_bans", "proposals"):
             db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM market_entries WHERE creator_id = ?", (user_id,))
