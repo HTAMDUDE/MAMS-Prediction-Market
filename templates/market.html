@@ -145,8 +145,8 @@
       <h2>Positions <span class="muted small">{{ holder_count }} player{{ '' if holder_count == 1 else 's' }}</span></h2>
       {% for h in holders %}
       <details class="holder-group" {{ 'open' if loop.index <= 2 }}>
-        <summary><strong>{{ h.outcome.label }}</strong>
-          {% if b.m.status == 'resolved' and h.outcome.id == b.m.resolved_outcome_id %}<span class="up">✓</span>{% endif %}
+        <summary><strong>{{ h.label }}</strong>
+          {% if h.won %}<span class="up">✓</span>{% endif %}
           <span class="muted small">· {{ h.people|length }} holder{{ '' if h.people|length == 1 else 's' }} · {{ h.total|money }} shares</span></summary>
         <div class="table-scroll">
         <table class="table stack-mobile">

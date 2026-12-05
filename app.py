@@ -3778,22 +3778,28 @@ def market(mid):
     holders = []
     if b["m"]["status"] != "cancelled":
         q = [o["shares"] for o in b["outcomes"]]
-        for i, o in enumerate(b["outcomes"]):
-            rows = db.execute(
-                "SELECT p.user_id, p.shares, p.cost, u.username, u.is_admin FROM positions p "
-                "JOIN users u ON u.id = p.user_id WHERE p.outcome_id = ? AND p.shares >= 0.005 "
-                "ORDER BY p.shares DESC, u.username", (o["id"],)).fetchall()
-            if not rows:
-                continue
-            people = []
-            for r in rows:
-                if b["m"]["status"] == "resolved":
-                    value = r["shares"] if o["id"] == b["m"]["resolved_outcome_id"] else 0.0
-                else:
-                    value = lmsr.sell_value(q, b["m"]["b"], i, r["shares"])
-                people.append({"username": r["username"], "is_admin": r["is_admin"], "user_id": r["user_id"],
-                               "shares": r["shares"], "cost": r["cost"], "value": value})
-            holders.append({"outcome": o, "people": people, "total": sum(x["shares"] for x in people)})
+        for side in ("for", "against"):  # bets against an outcome (multiple-choice markets) get their own groups
+            for i, o in enumerate(b["outcomes"]):
+                rows = db.execute(
+                    "SELECT p.user_id, p.shares, p.cost, u.username, u.is_admin FROM positions p "
+                    "JOIN users u ON u.id = p.user_id WHERE p.outcome_id = ? AND COALESCE(p.side, 'for') = ? "
+                    "AND p.shares >= 0.005 ORDER BY p.shares DESC, u.username", (o["id"], side)).fetchall()
+                if not rows:
+                    continue
+                won = (o["id"] != b["m"]["resolved_outcome_id"]) if side == "against" \
+                    else (o["id"] == b["m"]["resolved_outcome_id"])
+                sell = lmsr.sell_against_value if side == "against" else lmsr.sell_value
+                people = []
+                for r in rows:
+                    if b["m"]["status"] == "resolved":
+                        value = r["shares"] if won else 0.0
+                    else:
+                        value = sell(q, b["m"]["b"], i, r["shares"])
+                    people.append({"username": r["username"], "is_admin": r["is_admin"], "user_id": r["user_id"],
+                                   "shares": r["shares"], "cost": r["cost"], "value": value})
+                holders.append({"outcome": o, "label": ("Against " if side == "against" else "") + o["label"],
+                                "won": b["m"]["status"] == "resolved" and won,
+                                "people": people, "total": sum(x["shares"] for x in people)})
     if g.user:
         by_id = {o["id"]: o for o in b["outcomes"]}
         q = [o["shares"] for o in b["outcomes"]]
