@@ -3985,14 +3985,9 @@ def market(mid):
     lottery_info = None
     ld = db.execute("SELECT * FROM lottery_draws WHERE market_id = ? LIMIT 1", (mid,)).fetchone()
     if ld is not None:
-        ld_sold = db.execute(
-            "SELECT COUNT(*) FROM lottery_tickets WHERE draw_id = ? AND status != 'cancelled'", (ld["id"],)
-        ).fetchone()[0]
-        lottery_info = {
-            "draw": ld, "sold": ld_sold, "total": len(LOTTERY_ALL_CODES),
-            "pct": ld_sold / len(LOTTERY_ALL_CODES) * 100.0,
-            "code": format_lottery_code(ld["winning_code"]) if ld["winning_code"] else "",
-        }
+        # No ticket count here: how many of the 336 tickets are sold is exactly the chance of a jackpot, which
+        # would give away this market's answer.
+        lottery_info = {"draw": ld, "code": format_lottery_code(ld["winning_code"]) if ld["winning_code"] else ""}
     return render_template("market.html", b=b, history=history, trades=trades, comments=comments,
                            trend=trend, pick=pick if pick in {o["id"] for o in b["outcomes"]} else None,
                            my_positions=my_positions, my_limit_orders=my_limit_orders, block_reason=block_reason,

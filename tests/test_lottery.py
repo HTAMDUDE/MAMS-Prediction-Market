@@ -318,10 +318,16 @@ def test_weekly_lottery_jackpot_prediction_market_auto_creates_and_resolves(env)
     codes_b = appmod.buy_lottery_tickets(db, bob, 10)
     db.close()
 
-    # Market page shows live ticket odds tracker
+    # Neither the market page nor the lottery page shows players how many tickets are sold (that's the answer)
     page = env.get(f"/market/{mid1}")
     assert page.status_code == 200
-    assert b"10 / 336" in page.data
+    assert b"/ 336" not in page.data and b"Weekly Lottery" in page.data
+    login(env, "bob")  # a regular player (alice signed up first, so she's the owner)
+    lottery_page = env.get("/lottery").get_data(as_text=True)
+    assert "tickets left" not in lottery_page and "Tickets sold" not in lottery_page
+    admin = appmod.app.test_client()
+    login(admin, "alice")
+    assert "326</b> of 336 tickets left" in admin.get("/lottery").get_data(as_text=True)
 
     # Draw hits Bob's ticket -> market 1 auto-resolves YES, and draw 2 gets a brand-new open market!
     db = appmod.connect()

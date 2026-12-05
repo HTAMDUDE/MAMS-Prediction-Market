@@ -16,7 +16,9 @@
       <div class="lottery-pot">Ⓜ{{ draw.pot|money }}</div>
       <div class="muted small">
         Draws <b>{{ draw.draws_at|when }}</b> ({{ draw.draws_at|until }})
-        · {% if remaining > 0 %}<b>{{ remaining }}</b> of {{ total_codes }} tickets left{% else %}<b class="down">Sold out for this week</b>{% endif %}
+        {# how many tickets are sold is the jackpot chance, which the jackpot market bets on: only admins see it #}
+        {% if remaining <= 0 %}· <b class="down">Sold out for this week</b>
+        {% elif user and user.is_admin %}· <b>{{ remaining }}</b> of {{ total_codes }} tickets left (admins only){% endif %}
       </div>
     </div>
     <div class="lottery-secret">
@@ -30,7 +32,7 @@
     </div>
   </div>
   <div class="lottery-meta">
-    <span>Tickets sold: <b>{{ sold }}</b> (Ⓜ{{ draw.ticket_sales|money }})</span>
+    {% if user and user.is_admin %}<span>Tickets sold: <b>{{ sold }}</b> (Ⓜ{{ draw.ticket_sales|money }}, admins only)</span>{% endif %}
     <span>Fees: <b>Ⓜ{{ draw.fee_inflows|money }}</b></span>
     {% if draw.admin_adjust %}<span>Admin adjustments: <b>{{ draw.admin_adjust|signed_money }}</b></span>{% endif %}
     {% if draw.market_id %}<span><a href="{{ url_for('market', mid=draw.market_id) }}">Bet on whether the jackpot is won this week →</a></span>{% endif %}

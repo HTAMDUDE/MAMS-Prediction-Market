@@ -27,9 +27,8 @@
       {% if lottery_info %}
         <p class="muted small stock-rule">
           {% if lottery_info.draw.status == 'open' %}
-            🎟️ Weekly Lottery: <b>{{ lottery_info.sold }} / {{ lottery_info.total }}</b> tickets sold so far
-            (<b>{{ '%.1f'|format(lottery_info.pct) }}%</b> jackpot chance if drawn right now) · Pot: <b>Ⓜ{{ lottery_info.draw.pot|money }}</b> ·
-            <a href="{{ url_for('lottery') }}">View Lottery →</a>
+            🎟️ Settles automatically from this week's <a href="{{ url_for('lottery') }}">Weekly Lottery</a> draw
+            ({{ lottery_info.draw.draws_at|when }}).
           {% else %}
             🎟️ Weekly Lottery drawn: winning number <b>{{ lottery_info.code }}</b>
             ({% if lottery_info.draw.winner_name %}Jackpot won by <b>{{ lottery_info.draw.winner_name }}</b>{% else %}No jackpot winner — rolled over{% endif %}) ·
