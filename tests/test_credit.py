@@ -470,7 +470,7 @@ def test_each_extra_loan_costs_a_little():
     assert not [r for r in score(db, old)["reasons"] if "Took out" in r[1]]
 
 
-def test_limit_is_seven_times_net_worth_for_a_good_score():
+def test_limit_is_five_times_net_worth_for_a_good_score():
     db = _fresh_db()
     bob = _user(db, "bob", balance=2000)
     detail = appmod.credit_limit_detail(db, bob)

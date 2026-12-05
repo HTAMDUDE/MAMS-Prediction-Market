@@ -369,7 +369,7 @@ def test_proposals_flow():
         tok = csrf(admin.get("/admin"))
         admin.post(f"/admin/proposals/{pid}", data={"csrf_token": tok, "decision": "approve", "question": "X",
                                                     "outcomes": "A\nB", "closes_at": closes})
-        assert db.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM markets WHERE id NOT IN (SELECT market_id FROM lottery_draws WHERE market_id IS NOT NULL)").fetchone()[0] == 1
 
         # rejection with a note
         propose("Bad question?")

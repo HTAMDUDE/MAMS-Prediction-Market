@@ -270,6 +270,10 @@
           {% elif user and user.username == creator %}This is your market: you earn Ⓜ{{ ENTRY_FEE|int }} from each new trader.
           {% elif user %}You've already paid the entry fee here.{% endif %}</p>
       {% endif %}
+      {% if lottery_info and my_entry_fee %}
+        <p class="fee-note">Your first bet here includes a <b>Ⓜ{{ my_entry_fee|int }} entry fee</b> that goes into the
+          <a href="{{ url_for('lottery') }}">weekly lottery</a> pot.</p>
+      {% endif %}
       {% if user and block_reason %}
         <p class="muted">{{ block_reason }}</p>
       {% elif user %}

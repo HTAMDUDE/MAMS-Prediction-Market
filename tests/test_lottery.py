@@ -55,16 +55,11 @@ def test_combinatorics_exact_counts():
     win = "472"
     counts = {"jackpot": 0, "match1000": 0, "match100": 0, "none": 0}
     for c in appmod.LOTTERY_ALL_CODES:
-        tier, payout = appmod.score_lottery_ticket(c, win)
+        tier, share = appmod.score_lottery_ticket(c, win)
         counts[tier] += 1
-        if tier == "match1000":
-            assert payout == 1000.0
-        elif tier == "match100":
-            assert payout == 100.0
-        else:
-            assert payout == 0.0
+        assert share == appmod.LOTTERY_TIER_SHARES.get(tier, 0.0)
     assert counts == {"jackpot": 1, "match1000": 5, "match100": 150, "none": 180}
-
+    assert sum(appmod.LOTTERY_TIER_SHARES.values()) == pytest.approx(1.0)
 
 def test_next_draw_is_friday_245pm():
     # Monday -> same week Friday 14:45
@@ -127,14 +122,13 @@ def test_loan_ratio_is_5x_and_cannot_spend_borrowed_money_on_lottery(env):
     db.close()
 
 
-def test_lmsr_leftover_and_uncollected_late_fees_feed_lottery_pot(env):
+def test_uncollected_late_fees_feed_the_pot_but_leftover_pots_go_to_winners(env):
     alice = make_user("alice", 1000.0)
     bob = make_user("bob", 1000.0)
     db = appmod.connect()
-    draw0 = appmod.ensure_open_lottery_draw(db)
-    pot0 = draw0["pot"]
+    pot0 = appmod.ensure_open_lottery_draw(db)["pot"]
 
-    # Market with no creator closing in 10 minutes -> late trading fee is uncollected and goes to lottery pot!
+    # Market with no creator closing in 10 minutes -> the late trading fee has nobody to go to: lottery pot
     soon = (datetime.now() + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
     mid = appmod.create_market(db, "Quick?", "Resolves YES if quick test passes.", "Other",
                                soon, ["Yes", "No"], appmod.market_b(2), None)
@@ -142,45 +136,47 @@ def test_lmsr_leftover_and_uncollected_late_fees_feed_lottery_pot(env):
     appmod.execute_trade(db, alice, mid, yes_id, "buy", 100.0)
     appmod.execute_trade(db, bob, mid, no_id, "buy", 100.0)
     pot1 = appmod.ensure_open_lottery_draw(db)["pot"]
-    assert pot1 > pot0  # uncollected late fees went into lottery pot
+    assert pot1 > pot0
 
-    # Resolving market sends leftover LMSR pot to the lottery pot
+    # The market's leftover pot still goes to its winners, not the lottery
     leftover, _ = appmod.leftover_and_weights(db, mid, yes_id)
     assert leftover > 0
     appmod.resolve_market(db, mid, yes_id)
-    pot2 = appmod.ensure_open_lottery_draw(db)["pot"]
-    assert pot2 == pytest.approx(pot1 + leftover)
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(pot1)
+    assert db.execute("SELECT leftover_paid FROM markets WHERE id = ?", (mid,)).fetchone()[0] > 0
     db.close()
-
 
 def test_draw_rollover_and_jackpot_banner_and_last_week_ui(env):
     alice = make_user("alice", 5000.0)
     bob = make_user("bob", 5000.0)
     db = appmod.connect()
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == 0.0   # no money from nowhere
     codes_a = appmod.buy_lottery_tickets(db, alice, 5)
     draw1 = appmod.ensure_open_lottery_draw(db)
+    assert draw1["pot"] == pytest.approx(500.0)
 
-    # Pick a winning code Alice does NOT hold -> rollover, no banner!
-    miss = next(c for c in appmod.LOTTERY_ALL_CODES if c not in codes_a)
+    # A winning code nobody holds: every prize rolls over in full, no banner
+    miss = next(c for c in appmod.LOTTERY_ALL_CODES if c not in codes_a
+                and all(appmod.score_lottery_ticket(a, c)[0] == "none" for a in codes_a))
     res1 = appmod.settle_due_lottery(db, force_draw_id=draw1["id"], winning_code=miss)
-    assert res1["winners"] == []
+    assert res1["winners"] == [] and res1["other_paid"] == 0 and res1["next_pot"] == pytest.approx(500.0)
     assert appmod.get_setting(db, "lottery_banner") == ""
     draw2 = appmod.ensure_open_lottery_draw(db)
-    assert draw2["pot"] >= 2000.0
+    assert draw2["pot"] == pytest.approx(500.0)
 
-    # Now Bob buys tickets and hits the exact Jackpot!
+    # Now Bob buys tickets and hits the exact Jackpot: 60% of the 800 pot (less any share paid to smaller wins)
     codes_b = appmod.buy_lottery_tickets(db, bob, 3)
     hit = codes_b[0]
     bob_before = db.execute("SELECT balance FROM users WHERE id = ?", (bob,)).fetchone()[0]
     res2 = appmod.settle_due_lottery(db, force_draw_id=draw2["id"], winning_code=hit)
     assert res2["winners"] == ["bob"]
-    assert res2["jackpot_paid"] >= 2000.0
+    assert res2["jackpot_paid"] == pytest.approx(0.60 * 800)
     bob_after = db.execute("SELECT balance FROM users WHERE id = ?", (bob,)).fetchone()[0]
-    assert bob_after >= bob_before + 2000.0
+    assert bob_after >= bob_before + 480.0
     assert "bob" in appmod.get_setting(db, "lottery_banner")
-    # Next draw resets to Ⓜ2,000
+    # whatever wasn't paid out rolls over; nothing is added
     draw3 = appmod.ensure_open_lottery_draw(db)
-    assert draw3["pot"] == pytest.approx(2000.0)
+    assert draw3["pot"] == pytest.approx(800 - res2["jackpot_paid"] - res2["other_paid"])
     # Activity log has lottery entries for Bob
     act = db.execute("SELECT COUNT(*) FROM activity WHERE user_id = ? AND kind = 'lottery'", (bob,)).fetchone()[0]
     assert act >= 2
@@ -196,7 +192,7 @@ def test_draw_rollover_and_jackpot_banner_and_last_week_ui(env):
     assert b"JACKPOT" in page.data
 
 
-def test_admin_pot_adjust_below_2000_and_cancel_ticket(env):
+def test_admin_pot_adjust_and_cancel_ticket(env):
     admin = make_user("admin", 1000.0, is_admin=1)
     alice = make_user("alice", 1000.0)
     db = appmod.connect()
@@ -207,8 +203,8 @@ def test_admin_pot_adjust_below_2000_and_cancel_ticket(env):
     login(env, "admin")
     tok = csrf(env.get("/lottery"))
 
-    # Subtract pot below Ⓜ2,000 (e.g. -1500 from 2100 -> 600)
-    r = env.post("/admin/lottery/adjust", data={"csrf_token": tok, "amount": "-1500", "reason": "trim"},
+    # Boost the pot by 500 (100 from the ticket -> 600)
+    r = env.post("/admin/lottery/adjust", data={"csrf_token": tok, "amount": "500", "reason": "boost"},
                  follow_redirects=True)
     assert r.status_code == 200
     db = appmod.connect()
@@ -247,23 +243,23 @@ def test_sell_ticket_for_50_and_admin_early_draw_and_prize_order(env):
     db = appmod.connect()
     assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(950.0)
     assert appmod.net_worths(db)[alice] == pytest.approx(nw_holding)
-    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(2050.0)
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(50.0)
 
-    # Verify Ⓜ1,000 and Ⓜ100 prizes are deducted AND logged BEFORE the Jackpot payout.
+    # Each tier gets its share of the pot, split among its tickets, and never more than the pot in total.
     draw = appmod.ensure_open_lottery_draw(db)
     db.execute("UPDATE lottery_draws SET pot = 5000.0 WHERE id = ?", (draw["id"],))
-    # Insert 3 deterministic tickets: Jackpot ('472'), 3-box ('742' -> Ⓜ1000), 2-match ('471' -> Ⓜ100)
+    # Jackpot ('472'), all 3 wrong order ('742', '247'), 2-match / 1 exact ('471')
     now = appmod.now_str()
-    db.execute("INSERT INTO lottery_tickets (draw_id, user_id, code, price, status, created_at) VALUES (?, ?, '472', 100, 'open', ?)", (draw["id"], bob, now))
-    db.execute("INSERT INTO lottery_tickets (draw_id, user_id, code, price, status, created_at) VALUES (?, ?, '742', 100, 'open', ?)", (draw["id"], alice, now))
-    db.execute("INSERT INTO lottery_tickets (draw_id, user_id, code, price, status, created_at) VALUES (?, ?, '471', 100, 'open', ?)", (draw["id"], alice, now))
+    for code, who in (("472", bob), ("742", alice), ("247", alice), ("471", alice)):
+        db.execute("INSERT INTO lottery_tickets (draw_id, user_id, code, price, status, created_at) "
+                   "VALUES (?, ?, ?, 100, 'open', ?)", (draw["id"], who, code, now))
     db.commit()
     res = appmod.settle_due_lottery(db, force_draw_id=draw["id"], winning_code="472")
-    assert res["other_paid"] == pytest.approx(1100.0)
-    assert res["jackpot_paid"] == pytest.approx(3900.0)  # 5000 - 1100 paid out BEFORE jackpot
-    acts = db.execute("SELECT id, detail FROM activity WHERE kind = 'lottery' AND amount > 0 ORDER BY id").fetchall()
-    # The last positive lottery payout must be the JACKPOT (paid strictly after Ⓜ1,000 and Ⓜ100).
-    assert "JACKPOT" in acts[-1]["detail"]
+    assert res["jackpot_paid"] == pytest.approx(3000.0)                 # 60%
+    assert res["other_paid"] == pytest.approx(1250.0 + 750.0)            # 25% split by two, 15% to one
+    payouts = dict(db.execute("SELECT code, payout FROM lottery_tickets WHERE draw_id = ?", (draw["id"],)).fetchall())
+    assert payouts["742"] == payouts["247"] == pytest.approx(625.0) and payouts["471"] == pytest.approx(750.0)
+    assert res["next_pot"] == pytest.approx(0.0)
     db.close()
 
     # Admin early draw via POST /admin/lottery/draw
@@ -301,7 +297,7 @@ def test_bulk_sell_selected_and_sell_all_lottery_tickets(env):
     db = appmod.connect()
     assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(1750.0)
     assert db.execute("SELECT COUNT(*) FROM lottery_tickets WHERE user_id = ? AND status = 'open'", (alice,)).fetchone()[0] == 0
-    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(2250.0)  # 2000 + 500 - 250
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(250.0)  # 500 in, 250 sold back
     db.close()
 
 
@@ -339,4 +335,17 @@ def test_weekly_lottery_jackpot_prediction_market_auto_creates_and_resolves(env)
 
     draw2 = appmod.ensure_open_lottery_draw(db)
     assert draw2["market_id"] is not None and draw2["market_id"] != mid1
+    db.close()
+
+
+def test_the_jackpot_market_charges_an_entry_fee_into_the_pot(env):
+    alice = make_user("alice", 1000.0)
+    db = appmod.connect()
+    draw = appmod.ensure_open_lottery_draw(db)
+    yes = appmod.get_outcomes(db, draw["market_id"])[0]["id"]
+    msg = appmod.execute_trade(db, alice, draw["market_id"], yes, "buy", 50.0)
+    assert "entry fee to the weekly lottery pot" in msg
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(10.0)
+    appmod.execute_trade(db, alice, draw["market_id"], yes, "buy", 50.0)   # only the first bet pays it
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(10.0)
     db.close()

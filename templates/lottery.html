@@ -12,7 +12,7 @@
 <div class="card lottery-hero">
   <div class="lottery-hero-top">
     <div>
-      <span class="muted small">Current pot (Jackpot min Ⓜ{{ LOTTERY_DEFAULT_POT|int|money|replace('.00', '') }})</span>
+      <span class="muted small">Current pot (all prizes come out of it)</span>
       <div class="lottery-pot">Ⓜ{{ draw.pot|money }}</div>
       <div class="muted small">
         Draws <b>{{ draw.draws_at|when }}</b> ({{ draw.draws_at|until }})
@@ -31,14 +31,15 @@
   </div>
   <div class="lottery-meta">
     <span>Tickets sold: <b>{{ sold }}</b> (Ⓜ{{ draw.ticket_sales|money }})</span>
-    <span>LMSR &amp; late fees: <b>Ⓜ{{ draw.fee_inflows|money }}</b></span>
+    <span>Fees: <b>Ⓜ{{ draw.fee_inflows|money }}</b></span>
     {% if draw.admin_adjust %}<span>Admin adjustments: <b>{{ draw.admin_adjust|signed_money }}</b></span>{% endif %}
     {% if draw.market_id %}<span><a href="{{ url_for('market', mid=draw.market_id) }}">Bet on whether the jackpot is won this week →</a></span>{% endif %}
   </div>
   <div class="lottery-prizes">
-    <div><span class="tag">Jackpot</span> <b>All 3 in exact order</b> → remaining pot or Ⓜ{{ LOTTERY_DEFAULT_POT|int }} (whichever is greater)</div>
-    <div><span class="tag">Ⓜ{{ LOTTERY_PRIZE_3_BOX|int }}</span> <b>All 3 right, wrong order</b></div>
-    <div><span class="tag">Ⓜ{{ LOTTERY_PRIZE_SMALL|int }}</span> <b>Any 2 in any order</b>, or <b>1 in the exact right spot</b></div>
+    <div><span class="tag">{{ (LOTTERY_TIER_SHARES.jackpot * 100)|int }}% of the pot</span> <b>Jackpot: all 3 in exact order</b> (now Ⓜ{{ (draw.pot * LOTTERY_TIER_SHARES.jackpot)|money }})</div>
+    <div><span class="tag">{{ (LOTTERY_TIER_SHARES.match1000 * 100)|int }}% of the pot</span> <b>All 3 right, wrong order</b> (now Ⓜ{{ (draw.pot * LOTTERY_TIER_SHARES.match1000)|money }})</div>
+    <div><span class="tag">{{ (LOTTERY_TIER_SHARES.match100 * 100)|int }}% of the pot</span> <b>Any 2 in any order</b>, or <b>1 in the exact right spot</b> (now Ⓜ{{ (draw.pot * LOTTERY_TIER_SHARES.match100)|money }})</div>
+    <p class="muted small">Each prize is split equally among that week's winning tickets in its tier. A prize nobody wins rolls over to next week's pot.</p>
   </div>
 </div>
 
@@ -185,7 +186,7 @@
         <tr>
           <td><strong>{{ w.username }}</strong></td>
           <td>{{ fmt_code(w.code) }}</td>
-          <td>{% if w.tier == 'jackpot' %}<span class="status status-approved">Jackpot</span>{% elif w.tier == 'match1000' %}All 3 (any order){% else %}2 match / 1 exact{% endif %}</td>
+          <td>{% if w.tier == 'jackpot' %}<span class="status status-approved">Jackpot</span>{% else %}{{ LOTTERY_TIER_NAMES.get(w.tier, w.tier) }}{% endif %}</td>
           <td class="num up"><b>+Ⓜ{{ w.payout|money }}</b></td>
         </tr>
       {% endfor %}

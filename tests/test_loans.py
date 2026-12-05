@@ -305,7 +305,7 @@ def test_overdue_borrower_cannot_create_or_propose_markets():
     assert db.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 0
     db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (bob,))
     assert "overdue loan" in _post(client, "/admin/markets", **form).get_data(as_text=True)
-    assert db.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM markets WHERE id NOT IN (SELECT market_id FROM lottery_draws WHERE market_id IS NOT NULL)").fetchone()[0] == 0
 
 
 def test_collection_needs_the_grace_period_and_an_open_market():
@@ -538,7 +538,7 @@ def test_overdue_proposer_gets_the_opening_bet_refunded_not_an_error():
     assert "Approved!" in html and "couldn&#39;t be placed" in html and "overdue loan" in html
     assert db.execute("SELECT status FROM proposals WHERE id = ?", (pid,)).fetchone()[0] == "approved"
     assert db.execute("SELECT COUNT(*) FROM positions WHERE user_id = ?", (sam_id,)).fetchone()[0] == 0
-    assert db.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM markets WHERE id NOT IN (SELECT market_id FROM lottery_draws WHERE market_id IS NOT NULL)").fetchone()[0] == 1
 
 
 def test_resolving_after_a_take_over_pays_the_same_total_split_by_shares():

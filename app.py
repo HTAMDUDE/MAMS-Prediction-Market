@@ -108,9 +108,15 @@ LOTTERY_LEN = 3
 LOTTERY_ALL_CODES = tuple("".join(p) for p in itertools.permutations(LOTTERY_DIGITS, LOTTERY_LEN))
 LOTTERY_TICKET_PRICE = 100.0
 LOTTERY_TICKET_BOOK_VALUE = 50.0  # each open ticket counts as Ⓜ50 in net worth / leaderboard until drawn
-LOTTERY_DEFAULT_POT = 2000.0
-LOTTERY_PRIZE_3_BOX = 1000.0      # all 3 numbers right, wrong order
-LOTTERY_PRIZE_SMALL = 100.0       # any 2 numbers in any order, or any 1 number in the exact right position
+# Prizes come only out of the pot (ticket sales, fees with nobody else to go to, rollovers): no money is created.
+# Each winning tier gets this share of the pot, split equally among its winning tickets; a tier nobody wins rolls
+# its share over to next week.
+LOTTERY_TIER_SHARES = {
+    "jackpot": 0.60,     # all 3 in exact order
+    "match1000": 0.25,   # all 3 right numbers, wrong order (the key predates shares; it isn't Ⓜ1,000 any more)
+    "match100": 0.15,    # any 2 numbers in any order, or any 1 number in the exact right position
+}
+LOTTERY_TIER_NAMES = {"jackpot": "Jackpot", "match1000": "All 3, any order", "match100": "2 numbers or 1 exact spot"}
 LOTTERY_MAX_PER_USER = 100        # max tickets one player can buy in a single weekly draw
 LOTTERY_DRAW_WEEKDAY = 4          # Friday (Monday = 0)
 LOTTERY_DRAW_HOUR = 14            # 2:45 PM school time
@@ -566,7 +572,7 @@ def ensure_open_lottery_draw(db, starting_pot=None):
             db.execute("UPDATE lottery_draws SET market_id = ? WHERE id = ?", (mid, row["id"]))
             row = db.execute("SELECT * FROM lottery_draws WHERE id = ?", (row["id"],)).fetchone()
         return row
-    pot = LOTTERY_DEFAULT_POT if starting_pot is None else max(0.0, cents(starting_pot))
+    pot = 0.0 if starting_pot is None else max(0.0, cents(starting_pot))
     now = now_str()
     draws_at = next_lottery_draw_dt().strftime("%Y-%m-%d %H:%M:%S")
     mid = _insert_lottery_market(db, draws_at)
@@ -1336,13 +1342,41 @@ def log_activity(db, user_id, kind, amount, market=None, detail=""):
 def entry_fee_due(db, m, user_id):
     """What this user owes the creator before their next bet in market m: ENTRY_FEE on their first bet, else 0.
     Nothing is owed on markets without a creator, by the creator, or by anyone who traded before fees existed."""
-    if m["created_by"] is None or user_id == m["created_by"]:
+    if m["created_by"] is None:  # the weekly jackpot market has no creator: its entry fee goes to the lottery pot
+        if not is_lottery_market(db, m):
+            return 0.0
+    elif user_id == m["created_by"]:
         return 0.0
     if db.execute("SELECT 1 FROM market_entries WHERE market_id = ? AND user_id = ?", (m["id"], user_id)).fetchone():
         return 0.0
     if db.execute("SELECT 1 FROM trades WHERE market_id = ? AND user_id = ? LIMIT 1", (m["id"], user_id)).fetchone():
         return 0.0
     return ENTRY_FEE
+
+
+def is_lottery_market(db, m):
+    """Is this the auto-created weekly 'Will the lottery jackpot be won?' market?"""
+    return m["created_by"] is None and db.execute(
+        "SELECT 1 FROM lottery_draws WHERE market_id = ? LIMIT 1", (m["id"],)).fetchone() is not None
+
+
+def fee_payee_name(db, m):
+    """Who a market's entry fee goes to, for messages: its creator, or the lottery pot."""
+    return creator_name(db, m) or "the weekly lottery pot"
+
+
+def pay_entry_fee(db, m, user_id, username, fee):
+    """Take a first-bet entry fee from user_id and pay it to the market's creator, or into the lottery pot for the
+    weekly jackpot market (which has no creator). Must run inside the caller's transaction."""
+    db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (fee, user_id))
+    log_activity(db, user_id, "fee", -fee, m, f"Entry fee (first bet), paid to {fee_payee_name(db, m)}")
+    if m["created_by"] is None:
+        add_to_lottery_pot(db, fee, "fee")
+        return
+    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (fee, m["created_by"]))
+    log_activity(db, m["created_by"], "earning", fee, m, f"Entry fee from {username}")
+    db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) VALUES (?, ?, ?, ?, ?)",
+               (m["id"], user_id, m["created_by"], fee, now_str()))
 
 
 def creator_name(db, m):
@@ -1414,8 +1448,13 @@ def leftover_and_weights(db, market_id, outcome_id, extra=None):
 
 
 def estimated_bonus(db, market_id, outcome_id, user_id, extra=None):
-    """Leftover market pots now go into the weekly lottery pot rather than individual winner bonuses."""
-    return 0.0
+    """If this outcome won right now, roughly what this user's share of the leftover pot would be. It's computed
+    exactly like the real payout, but changes with every trade. Pass `extra` to include a bet not yet placed."""
+    leftover, weights = leftover_and_weights(db, market_id, outcome_id, extra)
+    total = sum(weights.values())
+    if leftover < 0.01 or user_id not in weights:
+        return 0.0
+    return math.floor(leftover * weights[user_id] / total * 100) / 100
 
 
 def trade_block_reason(db, user_id, market_id):
@@ -1854,12 +1893,7 @@ def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=Non
             b_label = side_label(raw_label, b_side)
             creator = creator_name(db, m)
             if b_fee:
-                db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (b_fee, user_id))
-                log_activity(db, user_id, "fee", -b_fee, m, f"Entry fee (first bet), paid to {creator}")
-                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (b_fee, m["created_by"]))
-                log_activity(db, m["created_by"], "earning", b_fee, m, f"Entry fee from {user['username']}")
-                db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) VALUES (?, ?, ?, ?, ?)",
-                           (market_id, user_id, m["created_by"], b_fee, now))
+                pay_entry_fee(db, m, user_id, user["username"], b_fee)
             new_s = lmsr.from_centi_shares(lmsr.to_centi_shares(held) + b_sc)
             new_c = lmsr.from_cents(lmsr.to_cents(held_cost) + lmsr.to_cents(b_coins))
             apply_outcome_delta(db, outs, idx, b_side, b_sc)
@@ -1884,7 +1918,7 @@ def execute_trade(db, user_id, market_id, outcome_id, action, value, min_out=Non
                 parts.append(f"bought {b_shares:,.2f} shares of “{b_label}” for Ⓜ{b_coins:,.2f} ({win_text.lower()} they pay Ⓜ{new_s:,.2f} in total)")
             else:
                 parts.append(f"You paid Ⓜ{b_coins:,.2f} for {b_shares:,.2f} shares of “{b_label}”"
-                             + (f" plus a Ⓜ{b_fee:,.0f} entry fee to {creator}" if b_fee else "")
+                             + (f" plus a Ⓜ{b_fee:,.0f} entry fee to {fee_payee_name(db, m)}" if b_fee else "")
                              + f". {win_text} they pay Ⓜ{new_s:,.2f} in total")
 
         now_pct = plan["new_price"] * 100
@@ -2166,13 +2200,7 @@ def _try_fill_limit_order(db, m, outs, idx, order):
         late = lmsr.from_cents(late_cents)
 
         if fee:
-            creator = creator_name(db, m)
-            db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (fee, uid))
-            log_activity(db, uid, "fee", -fee, m, f"Entry fee (first bet), paid to {creator}")
-            db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (fee, m["created_by"]))
-            log_activity(db, m["created_by"], "earning", fee, m, f"Entry fee from {user['username']}")
-            db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) VALUES (?, ?, ?, ?, ?)",
-                       (market_id, uid, m["created_by"], fee, now_str()))
+            pay_entry_fee(db, m, uid, user["username"], fee)
 
         d_shares_centi, d_cash = shares_centi, -coins
         new_shares = lmsr.from_centi_shares(held_centi + shares_centi)
@@ -2440,12 +2468,20 @@ def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False)
             lbl = side_label(outs[w["outcome_id"]], w["side"])
             log_activity(db, w["user_id"], "payout", w["shares"], m,
                          f"Won: {w['shares']:,.2f} “{lbl}” shares paid Ⓜ1 each")
-        # Whatever is left in the pot after paying Ⓜ1 per winning share goes into the weekly lottery pot.
-        leftover, _weights = leftover_and_weights(db, market_id, outcome_id)
+        # Whatever is left in the pot after paying Ⓜ1 per winning share goes to the winners in proportion to their
+        # unhedged winning shares (see leftover_and_weights). If the pot is short, the house covers the gap.
+        # Positions aren't changed by paying out, so computing this after the Ⓜ1 payments above is fine.
+        leftover, weights = leftover_and_weights(db, market_id, outcome_id)
+        total_weight = sum(weights.values())
         leftover_paid = 0.0
-        if leftover >= 0.01:
-            add_to_lottery_pot(db, leftover, "fee")
-            leftover_paid = cents(leftover)
+        if leftover >= 0.01 and total_weight > EPS:
+            for uid, weight in weights.items():
+                cut = math.floor(leftover * weight / total_weight * 100) / 100
+                if cut >= 0.01:
+                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (cut, uid))
+                    log_activity(db, uid, "payout", cut, m,
+                                 f"Bonus: your share of the Ⓜ{leftover:,.2f} left in the pot")
+                    leftover_paid += cut
         for p in db.execute("SELECT p.user_id, p.shares, p.outcome_id, p.side FROM positions p JOIN outcomes o "
                             "ON o.id = p.outcome_id WHERE o.market_id = ? AND p.shares > 1e-9 AND "
                             "((p.side = 'for' AND p.outcome_id != ?) OR (p.side = 'against' AND p.outcome_id = ?))",
@@ -3943,7 +3979,8 @@ def market(mid):
                              "WHERE mb.market_id = ? ORDER BY u.username", (mid,)).fetchall()
         all_users = [r["username"] for r in db.execute("SELECT username FROM users ORDER BY username")]
     creator = creator_name(db, m)
-    my_entry_fee = entry_fee_due(db, m, g.user["id"]) if g.user else (ENTRY_FEE if creator else 0.0)
+    my_entry_fee = entry_fee_due(db, m, g.user["id"]) if g.user else \
+        (ENTRY_FEE if creator or is_lottery_market(db, m) else 0.0)
     pick = request.args.get("pick", type=int)
     lottery_info = None
     ld = db.execute("SELECT * FROM lottery_draws WHERE market_id = ? LIMIT 1", (mid,)).fetchone()
@@ -4136,7 +4173,7 @@ def quote():
             opp_held = opp_pos["shares"] if opp_pos else 0.0
             fee = entry_fee_due(db, m, g.user["id"]) if action == "buy" else 0.0
         else:
-            fee = ENTRY_FEE if action == "buy" and m["created_by"] is not None else 0.0
+            fee = ENTRY_FEE if action == "buy" and (m["created_by"] is not None or is_lottery_market(db, m)) else 0.0
         plan = plan_trade(m, outs, i, action, value, side=side, balance=balance, held=held, opp_held=opp_held, fee=fee)
     except TradeError as e:
         return jsonify(ok=False, error=str(e))
@@ -4153,7 +4190,7 @@ def quote():
             est_bonus = estimated_bonus(db, mid, oid, who, (who, oid, shares, coins))
         return jsonify(
             ok=True, side=side, shares=round(shares, 4), coins=coins, entry_fee=entry_f,
-            creator=creator_name(db, m), late_fee=late, late_multiplier=late_multiplier(m),
+            creator=fee_payee_name(db, m) if fee else creator_name(db, m), late_fee=late, late_multiplier=late_multiplier(m),
             late_fee_to=late_to, est_bonus=est_bonus,
             avg_price=(coins / shares) if shares else 0,
             new_price=plan["new_price"],
@@ -4168,7 +4205,7 @@ def quote():
         )
     shares, coins, late = sell_leg["shares"], sell_leg["coins"], sell_leg["late"]
     return jsonify(ok=True, side=side, shares=round(shares, 4), coins=coins, entry_fee=0.0,
-                   creator=creator_name(db, m), late_fee=late, late_multiplier=late_multiplier(m),
+                   creator=fee_payee_name(db, m) if fee else creator_name(db, m), late_fee=late, late_multiplier=late_multiplier(m),
                    late_fee_to=late_to, est_bonus=0.0,
                    avg_price=coins / shares if shares else 0,
                    new_price=plan["new_price"], unwind=None, buy=None)
@@ -4395,16 +4432,17 @@ def score_lottery_ticket(code, winning_code):
     """Score a 3-digit ticket against `winning_code` (3 distinct digits from 1..8).
     Returns (tier, fixed_payout):
       - 'jackpot':   all 3 in exact order (jackpot pool calculated from remaining pot)
-      - 'match1000': all 3 right numbers, wrong order -> Ⓜ1,000
-      - 'match100':  any 2 numbers in any order OR any 1 number in exact position -> Ⓜ100
+      - 'match1000': all 3 right numbers, wrong order
+      - 'match100':  any 2 numbers in any order OR any 1 number in exact position
+    The second value is the tier's share of the pot (see LOTTERY_TIER_SHARES); 0 for no prize.
       - 'none':      no prize -> Ⓜ0
     """
     if code == winning_code:
-        return "jackpot", 0.0
+        return "jackpot", LOTTERY_TIER_SHARES["jackpot"]
     if set(code) == set(winning_code):
-        return "match1000", LOTTERY_PRIZE_3_BOX
+        return "match1000", LOTTERY_TIER_SHARES["match1000"]
     if len(set(code) & set(winning_code)) == 2 or any(a == b for a, b in zip(code, winning_code)):
-        return "match100", LOTTERY_PRIZE_SMALL
+        return "match100", LOTTERY_TIER_SHARES["match100"]
     return "none", 0.0
 
 
@@ -4506,56 +4544,44 @@ def settle_due_lottery(db, force_draw_id=None, winning_code=None):
             (draw["id"],),
         ).fetchall()
 
-        scored = []
-        jackpot_tickets = []
-        other_paid = 0.0
+        pot = cents(draw["pot"])
+        by_tier = {tier: [] for tier in LOTTERY_TIER_SHARES}
+        losers = []
         for t in tickets:
-            tier, fixed = score_lottery_ticket(t["code"], w_code)
-            scored.append((t, tier, fixed))
-            if tier == "jackpot":
-                jackpot_tickets.append(t)
-            else:
-                other_paid = cents(other_paid + fixed)
+            tier, _share = score_lottery_ticket(t["code"], w_code)
+            (by_tier[tier] if tier in by_tier else losers).append(t)
+        jackpot_tickets = by_tier["jackpot"]
 
-        remaining = cents(draw["pot"] - other_paid)
-        jackpot_paid = 0.0
+        # Each tier's share of the pot is split equally among its tickets (rounded down to the cent). Shares nobody
+        # won, and the rounding, roll over to next week. Nothing is paid beyond what's in the pot.
+        jackpot_paid = other_paid = 0.0
         winner_names = []
-        if jackpot_tickets:
-            jackpot_pool = max(LOTTERY_DEFAULT_POT, remaining)
-            each = floor_cents(jackpot_pool / len(jackpot_tickets))
-            jackpot_paid = cents(each * len(jackpot_tickets))
-            next_pot = LOTTERY_DEFAULT_POT
-        else:
-            each = 0.0
-            next_pot = max(LOTTERY_DEFAULT_POT, remaining)
-
-        # Pay Ⓜ1,000 and Ⓜ100 prizes first, before paying the Jackpot winner(s).
-        non_jackpot = [(t, tier, fixed) for t, tier, fixed in scored if tier != "jackpot"]
-        jackpot_only = [(t, tier, fixed) for t, tier, fixed in scored if tier == "jackpot"]
-
-        for t, tier, fixed in non_jackpot:
-            db.execute(
-                "UPDATE lottery_tickets SET status = 'drawn', tier = ?, payout = ? WHERE id = ?",
-                (tier, fixed, t["id"]),
-            )
-            if fixed > 0:
-                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (fixed, t["user_id"]))
-                if tier == "match1000":
-                    detail = f"Lottery win (all 3 numbers, any order): {format_lottery_code(t['code'])} vs {format_lottery_code(w_code)}"
-                else:
-                    detail = f"Lottery win (2 numbers or 1 exact spot): {format_lottery_code(t['code'])} vs {format_lottery_code(w_code)}"
-                log_activity(db, t["user_id"], "lottery", fixed, None, detail)
-
-        for t, tier, _fixed in jackpot_only:
-            db.execute(
-                "UPDATE lottery_tickets SET status = 'drawn', tier = ?, payout = ? WHERE id = ?",
-                (tier, each, t["id"]),
-            )
-            if each > 0:
+        code_txt = lambda t: f"{format_lottery_code(t['code'])} vs {format_lottery_code(w_code)}"
+        for tier, share in LOTTERY_TIER_SHARES.items():
+            tix = by_tier[tier]
+            if not tix:
+                continue
+            each = floor_cents(pot * share / len(tix))
+            for t in tix:
+                db.execute("UPDATE lottery_tickets SET status = 'drawn', tier = ?, payout = ? WHERE id = ?",
+                           (tier, each, t["id"]))
+                if each <= 0:
+                    continue
                 db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (each, t["user_id"]))
-                winner_names.append(t["username"])
-                detail = f"Lottery JACKPOT! Ticket {format_lottery_code(t['code'])} matched {format_lottery_code(w_code)}"
+                if tier == "jackpot":
+                    winner_names.append(t["username"])
+                    detail = f"Lottery JACKPOT! Ticket {code_txt(t)}"
+                else:
+                    detail = f"Lottery win ({LOTTERY_TIER_NAMES[tier]}, {share:.0%} of the pot shared by {len(tix)}): {code_txt(t)}"
                 log_activity(db, t["user_id"], "lottery", each, None, detail)
+            paid = cents(each * len(tix))
+            if tier == "jackpot":
+                jackpot_paid = paid
+            else:
+                other_paid = cents(other_paid + paid)
+        for t in losers:
+            db.execute("UPDATE lottery_tickets SET status = 'drawn', tier = 'none', payout = 0 WHERE id = ?", (t["id"],))
+        next_pot = max(0.0, cents(pot - jackpot_paid - other_paid))
 
         now = now_str()
         w_label = ", ".join(winner_names)
@@ -4597,7 +4623,7 @@ def settle_due_lottery(db, force_draw_id=None, winning_code=None):
 
 
 def adjust_lottery_pot(db, amount, reason=""):
-    """Admin: add to or subtract from the active lottery draw's pot (can go below Ⓜ2,000, floored at Ⓜ0)."""
+    """Admin: add to or subtract from the active lottery draw's pot (floored at Ⓜ0)."""
     amt = cents(amount)
     if not math.isfinite(amt) or amt == 0 or abs(amt) > 1_000_000:
         raise TradeError("Enter a non-zero adjustment up to ±1,000,000.")
@@ -4791,9 +4817,8 @@ def lottery():
         fmt_code=format_lottery_code,
         LOTTERY_TICKET_PRICE=LOTTERY_TICKET_PRICE,
         LOTTERY_TICKET_BOOK_VALUE=LOTTERY_TICKET_BOOK_VALUE,
-        LOTTERY_DEFAULT_POT=LOTTERY_DEFAULT_POT,
-        LOTTERY_PRIZE_3_BOX=LOTTERY_PRIZE_3_BOX,
-        LOTTERY_PRIZE_SMALL=LOTTERY_PRIZE_SMALL,
+        LOTTERY_TIER_SHARES=LOTTERY_TIER_SHARES,
+        LOTTERY_TIER_NAMES=LOTTERY_TIER_NAMES,
         LOTTERY_MAX_PER_USER=LOTTERY_MAX_PER_USER,
         overdue_message=overdue_block(db, g.user["id"]) if g.user else None,
     )
@@ -5452,13 +5477,7 @@ def seize_position(db, loan_id, lender_id, outcome_id, mode, side="for"):
                 if cash + EPS < fee:
                     raise TradeError(f"Taking over a first bet in this market costs the Ⓜ{fee:,.0f} entry fee "
                                      f"and you have Ⓜ{cash:,.2f}.")
-                creator = creator_name(db, m)
-                db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (fee, lender_id))
-                log_activity(db, lender_id, "fee", -fee, m, f"Entry fee (first bet), paid to {creator}")
-                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (fee, m["created_by"]))
-                log_activity(db, m["created_by"], "earning", fee, m, f"Entry fee from {names[lender_id]}")
-                db.execute("INSERT INTO market_entries (market_id, user_id, creator_id, fee, created_at) "
-                           "VALUES (?, ?, ?, ?, ?)", (m["id"], lender_id, m["created_by"], fee, now_str()))
+                pay_entry_fee(db, m, lender_id, names[lender_id], fee)
             mine = db.execute("SELECT * FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
                               (lender_id, outcome_id, side)).fetchone()
             set_position(db, borrower_id, outcome_id, new_shares, new_cost, side=side)

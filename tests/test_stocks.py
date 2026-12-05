@@ -245,7 +245,7 @@ def test_a_proposal_keeps_its_ticker_through_approval(env):
     page = admin.get(f"/admin/proposals/{p['id']}")
     assert 'value="AAPL"' in page.get_data(as_text=True)
     admin.post(f"/admin/proposals/{p['id']}", data={**form, "decision": "approve", "csrf_token": csrf(page)})
-    m = db.execute("SELECT * FROM markets").fetchone()
+    m = db.execute("SELECT * FROM markets WHERE id NOT IN (SELECT market_id FROM lottery_draws WHERE market_id IS NOT NULL)").fetchone()
     assert (m["category"], m["stock_ticker"], m["stock_date"]) == ("Stocks", "AAPL", closes.date().isoformat())
 
 
