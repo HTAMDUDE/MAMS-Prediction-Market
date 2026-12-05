@@ -1083,3 +1083,57 @@ function setupBetBar() {
     update();
   });
 })();
+
+// Weekly lottery buy form: +1/+5/+10 buttons increment quantity without submitting; Buy button submits.
+document.querySelectorAll('form[data-lottery-form]').forEach(form => {
+  const input = form.querySelector('#ticket-count');
+  const btn = form.querySelector('#lottery-buy-btn');
+  const price = parseFloat(form.dataset.price) || 100;
+  const max = parseInt(form.dataset.max, 10) || 0;
+  if (!input || !btn) return;
+  const sync = () => {
+    let n = parseInt(input.value, 10);
+    if (!isFinite(n) || n < 1) n = 0;
+    if (max > 0 && n > max) n = max;
+    btn.disabled = max <= 0 || n < 1;
+    btn.textContent = n >= 1
+      ? `Buy ${n} random ticket${n === 1 ? '' : 's'} · Ⓜ${(n * price).toLocaleString()}`
+      : 'Buy random ticket(s)';
+  };
+  form.querySelectorAll('[data-lottery-add]').forEach(b => b.addEventListener('click', () => {
+    if (max <= 0) return;
+    const add = parseInt(b.dataset.lotteryAdd, 10) || 0;
+    const cur = parseInt(input.value, 10) || 0;
+    input.value = Math.min(max, Math.max(1, cur + add));
+    sync();
+  }));
+  const maxBtn = form.querySelector('[data-lottery-max]');
+  if (maxBtn) maxBtn.addEventListener('click', () => {
+    if (max <= 0) return;
+    input.value = max;
+    sync();
+  });
+  input.addEventListener('input', sync);
+  sync();
+});
+
+// Weekly lottery bulk sell: track selected checkboxes and update "Sell selected" button.
+document.querySelectorAll('form[data-bulk-sell-form]').forEach(form => {
+  const boxes = [...document.querySelectorAll('input[name="ticket_ids"][form="bulk-sell-form"]')];
+  const allBox = form.querySelector('[data-bulk-select-all]');
+  const btn = form.querySelector('[data-bulk-sell-btn]');
+  const price = parseFloat(form.dataset.sellPrice) || 50;
+  if (!btn || !boxes.length) return;
+  const sync = () => {
+    const n = boxes.filter(b => b.checked).length;
+    btn.disabled = n === 0;
+    btn.textContent = n > 0 ? `Sell ${n} selected (Ⓜ${(n * price).toLocaleString()})` : 'Sell selected';
+    if (allBox) allBox.checked = n > 0 && n === boxes.length;
+  };
+  boxes.forEach(b => b.addEventListener('change', sync));
+  if (allBox) allBox.addEventListener('change', () => {
+    boxes.forEach(b => { b.checked = allBox.checked; });
+    sync();
+  });
+  sync();
+});

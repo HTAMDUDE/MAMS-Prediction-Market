@@ -24,6 +24,19 @@
       <h1 class="question">{{ b.m.question }}</h1>
       {% if b.ou %}<div class="ou-line">Over / Under {{ b.ou.text }}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>{% endif %}
       {% if b.stock %}<p class="muted small stock-rule">📈 {{ b.stock.rule }}</p>{% endif %}
+      {% if lottery_info %}
+        <p class="muted small stock-rule">
+          {% if lottery_info.draw.status == 'open' %}
+            🎟️ Weekly Lottery: <b>{{ lottery_info.sold }} / {{ lottery_info.total }}</b> tickets sold so far
+            (<b>{{ '%.1f'|format(lottery_info.pct) }}%</b> jackpot chance if drawn right now) · Pot: <b>Ⓜ{{ lottery_info.draw.pot|money }}</b> ·
+            <a href="{{ url_for('lottery') }}">View Lottery →</a>
+          {% else %}
+            🎟️ Weekly Lottery drawn: winning number <b>{{ lottery_info.code }}</b>
+            ({% if lottery_info.draw.winner_name %}Jackpot won by <b>{{ lottery_info.draw.winner_name }}</b>{% else %}No jackpot winner — rolled over{% endif %}) ·
+            <a href="{{ url_for('lottery') }}#last-week">View draw →</a>
+          {% endif %}
+        </p>
+      {% endif %}
 
       {% if b.binary and live_prices %}
         <div class="head-chance">
