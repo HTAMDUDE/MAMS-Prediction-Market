@@ -2071,3 +2071,27 @@ def test_bundle_many_matches_bundle():
     states = {b["m"]["id"]: b["state"] for b in singles}
     assert states[disputed] == "disputed" and states[quiet] == "open"
     assert {b["m"]["id"]: b["traders"] for b in singles}[busy] == 1
+
+
+def test_everyone_can_see_everyones_positions():
+    db = _fresh_db()
+    mid, (a, b_) = _market(db)
+    ann, bob = _user(db, "ann"), _user(db, "bob")
+    appmod.execute_trade(db, ann, mid, a, "buy", 50)
+    appmod.execute_trade(db, bob, mid, a, "buy", 20)
+    appmod.execute_trade(db, bob, mid, b_, "buy", 30)
+    visitor = appmod.app.test_client()                     # logged out
+    html = visitor.get(f"/market/{mid}").get_data(as_text=True)
+    section = html[html.index('id="positions"'):html.index('id="trades"')]
+    assert "2 players" in section and "ann" in section and "bob" in section
+    assert section.index("ann") < section.index("bob")    # biggest holder of the first outcome first
+    ann_shares = db.execute("SELECT shares FROM positions WHERE user_id = ? AND outcome_id = ?", (ann, a)).fetchone()[0]
+    assert f"{ann_shares:,.2f}" in section and "Sell value" in section
+    me = appmod.app.test_client()
+    signup(me, "carl")
+    assert 'class="is-me"' not in me.get(f"/market/{mid}").get_data(as_text=True)  # carl holds nothing
+    # once settled, it shows what each holding paid
+    appmod.resolve_market(db, mid, a)
+    html = visitor.get(f"/market/{mid}").get_data(as_text=True)
+    assert "Paid out" in html[html.index('id="positions"'):html.index('id="trades"')]
+    db.close()

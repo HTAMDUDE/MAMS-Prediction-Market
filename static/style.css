@@ -755,6 +755,11 @@ td .tag, .tag.pill { background: var(--surface-2); padding: 2px 7px; border-radi
 
 /* trades & comments */
 .trade-list { list-style: none; margin: 0; padding: 0; }
+.holder-group { border-top: 1px solid var(--line); padding: 8px 0; }
+.holder-group:first-of-type { border-top: 0; }
+.holder-group summary { cursor: pointer; padding: 4px 0; }
+.holder-group .table { margin-top: 6px; }
+.table tr.is-me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .trade-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: .9rem; }
 .trade-list li:last-child { border-bottom: 0; }
 .trade-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--up); }

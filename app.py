@@ -3462,6 +3462,27 @@ def market(mid):
     commenting_off = bool(g.user and db.execute("SELECT 1 FROM comment_mutes WHERE user_id = ?",
                                                 (g.user["id"],)).fetchone())
     my_positions = []
+    # Everyone's holdings, public like the trade list: per outcome, largest first. Open markets show what each
+    # holding would sell for now; resolved ones what it paid.
+    holders = []
+    if b["m"]["status"] != "cancelled":
+        q = [o["shares"] for o in b["outcomes"]]
+        for i, o in enumerate(b["outcomes"]):
+            rows = db.execute(
+                "SELECT p.user_id, p.shares, p.cost, u.username, u.is_admin FROM positions p "
+                "JOIN users u ON u.id = p.user_id WHERE p.outcome_id = ? AND p.shares >= 0.005 "
+                "ORDER BY p.shares DESC, u.username", (o["id"],)).fetchall()
+            if not rows:
+                continue
+            people = []
+            for r in rows:
+                if b["m"]["status"] == "resolved":
+                    value = r["shares"] if o["id"] == b["m"]["resolved_outcome_id"] else 0.0
+                else:
+                    value = lmsr.sell_value(q, b["m"]["b"], i, r["shares"])
+                people.append({"username": r["username"], "is_admin": r["is_admin"], "user_id": r["user_id"],
+                               "shares": r["shares"], "cost": r["cost"], "value": value})
+            holders.append({"outcome": o, "people": people, "total": sum(x["shares"] for x in people)})
     if g.user:
         by_id = {o["id"]: o for o in b["outcomes"]}
         q = [o["shares"] for o in b["outcomes"]]
@@ -3506,6 +3527,7 @@ def market(mid):
     return render_template("market.html", b=b, history=history, trades=trades, comments=comments,
                            trend=trend, pick=pick if pick in {o["id"] for o in b["outcomes"]} else None,
                            my_positions=my_positions, my_limit_orders=my_limit_orders, block_reason=block_reason,
+                           holders=holders, holder_count=len({x["user_id"] for h in holders for x in h["people"]}),
                            creator=creator, my_entry_fee=my_entry_fee,
                            late_t=late_multiplier(m) if b["state"] == "open" else 0.0,
                            blocked=blocked, all_users=all_users, clarifications=clarifications,

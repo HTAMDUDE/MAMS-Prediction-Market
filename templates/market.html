@@ -137,6 +137,38 @@
     </div>
     {% endif %}
 
+    {% if holders %}
+    <div class="card" id="positions">
+      <h2>Positions <span class="muted small">{{ holder_count }} player{{ '' if holder_count == 1 else 's' }}</span></h2>
+      {% for h in holders %}
+      <details class="holder-group" {{ 'open' if loop.index <= 2 }}>
+        <summary><strong>{{ h.outcome.label }}</strong>
+          {% if b.m.status == 'resolved' and h.outcome.id == b.m.resolved_outcome_id %}<span class="up">✓</span>{% endif %}
+          <span class="muted small">· {{ h.people|length }} holder{{ '' if h.people|length == 1 else 's' }} · {{ h.total|money }} shares</span></summary>
+        <div class="table-scroll">
+        <table class="table stack-mobile">
+          <thead><tr><th>Player</th><th class="num">Shares</th><th class="num">Spent</th>
+            <th class="num">{{ 'Paid out' if b.m.status == 'resolved' else 'Sell value' }}</th></tr></thead>
+          <tbody>
+          {% for p in h.people %}
+            <tr{% if user and p.user_id == user.id %} class="is-me"{% endif %}>
+              <td data-label="Player"><strong>{{ p.username }}</strong>
+                {% if user and p.user_id == user.id %}<span class="tag pill">you</span>{% endif %}
+                {% if p.is_admin %}<span class="tag pill">admin</span>{% endif %}
+                {% if p.user_id == b.m.created_by %}<span class="tag pill">creator</span>{% endif %}</td>
+              <td class="num" data-label="Shares">{{ p.shares|money }}</td>
+              <td class="num" data-label="Spent">Ⓜ{{ p.cost|money }}</td>
+              <td class="num {{ 'up' if p.value >= p.cost else 'down' }}" data-label="{{ 'Paid out' if b.m.status == 'resolved' else 'Sell value' }}">Ⓜ{{ p.value|money }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        </div>
+      </details>
+      {% endfor %}
+    </div>
+    {% endif %}
+
     <div class="card" id="trades">
       <div class="card-head"><h2>Recent trades</h2>{% if trades %}<a class="small" href="{{ url_for('activity', market=b.m.id) }}">All →</a>{% endif %}</div>
       {% if trades %}
