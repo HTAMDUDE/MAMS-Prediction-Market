@@ -88,7 +88,7 @@ LATE_FEE_TIERS = [  # (less than this much time left, T), checked in order
 
 CATEGORIES = ["Academics", "Competitions", "Sports", "Events", "Campus Life", "Weather", "Stocks", "Other"]
 # Moving-Line Over/Under markets: contract price stays 50/50 (2x payout), and bets move the line itself.
-# Line always has at most 1 decimal place; sensitivity is chosen from these presets (line move per Ⓜ100 bet).
+# The exact line is stored and used for all the maths; it is only rounded to 1 decimal place when shown.
 LINE_STEP_PRESETS = (0.2, 0.5, 1.0, 2.0, 5.0, 10.0)
 DEFAULT_LINE_STEP = 1.0
 # Over/Under markets in Stocks with a ticker resolve themselves from the closing price (see "stock over/unders").
@@ -843,12 +843,19 @@ def round_tenth(x):
     return round(float(x) + 0.0, 1)
 
 
-def ceil_tenth(x):
-    return math.ceil(float(x) * 10.0 - 1e-9) / 10.0
+def exact_line(x):
+    """Clears float noise only. Stakes are whole cents and steps have 2 decimals, so no real movement is lost.
+    Never round stored lines further: bets too small to move a rounded line could be split up for free profit."""
+    return round(float(x) + 0.0, 8)
 
 
-def floor_tenth(x):
-    return math.floor(float(x) * 10.0 + 1e-9) / 10.0
+def line_text(line, unit, actual=None):
+    """A moving line as shown to people: 1 decimal place. Once the result is known, a line that would look tied
+    with it but isn't is shown in full, so a win or loss never looks like a push."""
+    shown = round_tenth(line)
+    if actual is not None and shown == round_tenth(actual) and abs(line - actual) >= 1e-9:
+        return f"{line:,.8f}".rstrip("0").rstrip(".") + ou_text(0, unit)[1:]
+    return ou_text(shown, unit)
 
 
 def clamp_line(x, lo=None, hi=None):
@@ -857,7 +864,7 @@ def clamp_line(x, lo=None, hi=None):
         v = max(float(lo), v)
     if hi is not None:
         v = min(float(hi), v)
-    return round_tenth(v)
+    return exact_line(v)
 
 
 def parse_moving_line_fields(f):
@@ -898,8 +905,8 @@ def parse_moving_line_fields(f):
 
 
 def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
-    """Price a 50/50 Moving-Line bet (side: 'over' | 'under'). Locked line is the midpoint of the move,
-    rounded to 0.1 against the trader so self-middling can never produce free profit."""
+    """Price a 50/50 Moving-Line bet (side: 'over' | 'under'). Locked line is the exact midpoint of the
+    move, so splitting a bet into small pieces gives no better line than placing it at once."""
     if side not in ("over", "under"):
         raise TradeError("Pick Over or Under.")
     if not math.isfinite(stake) or stake > MAX_TRADE_VALUE:
@@ -907,13 +914,12 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
     stake = cents(stake)
     if stake < MIN_BET - EPS:
         raise TradeError(f"Minimum bet is Ⓜ{MIN_BET:.0f}.")
-    cur = round_tenth(m["ou_line"])
+    cur = exact_line(m["ou_line"])
     step = float(m["line_step"])
     lo, hi = m["line_min"], m["line_max"]
     delta = step * (stake / 100.0)
     new_line = clamp_line(cur + delta if side == "over" else cur - delta, lo, hi)
-    mid = (cur + new_line) / 2.0
-    locked = clamp_line(ceil_tenth(mid) if side == "over" else floor_tenth(mid), lo, hi)
+    locked = clamp_line((cur + new_line) / 2.0, lo, hi)
     shares = cents(stake * 2.0)
     late = late_fee(shares, 0.5, late_multiplier(m), buy=True)
     if balance is not None and stake + fee + late > balance + EPS:
@@ -933,9 +939,10 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
 
 def quote_moving_line_cashout(m, bet, move_line=True):
     """Formula-based early cash-out value for an open Moving-Line bet.
-    Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint,
-    so buying and immediately cashing out can never mint coins."""
-    cur = round_tenth(m["ou_line"])
+    Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint.
+    Never pays more than the stake: anyone can push the line with a second bet (or a second account), so paying a
+    profit here would let them make risk-free coins. Profit only comes from winning when the market resolves."""
+    cur = exact_line(m["ou_line"])
     step = float(m["line_step"])
     lo, hi = m["line_min"], m["line_max"]
     stake = float(bet["stake"])
@@ -948,7 +955,7 @@ def quote_moving_line_cashout(m, bet, move_line=True):
     sigma = max(0.5, 5.0 * step)
     z = max(-30.0, min(30.0, diff / sigma))
     p_win = 1.0 / (1.0 + math.exp(-z))
-    gross = floor_cents(2.0 * stake * p_win)
+    gross = min(cents(stake), floor_cents(2.0 * stake * p_win))
     late = min(late_fee(2.0 * stake, p_win, late_multiplier(m), buy=False), gross) if (move_line and gross >= 0.01) else 0.0
     return {"gross": gross, "late": late, "net": cents(gross - late), "p_win": p_win, "new_line": new_line}
 
@@ -1266,12 +1273,13 @@ def _build_bundle(m, outs, stats, has_dispute):
         "state": state,
         # "binary" = shown as a single chance % (Yes/No, and Over/Under where Over is outcome 0)
         "binary": is_binary([o["label"] for o in outs]) or m["ou_line"] is not None,
-        "ou": ({"text": ou_text(m["ou_line"], m["ou_unit"]),
+        "ou": ({"text": (line_text if ml else ou_text)(m["ou_line"], m["ou_unit"]),
                 "result": None if m["ou_result"] is None else ou_text(m["ou_result"], m["ou_unit"])}
                if m["ou_line"] is not None else None),
         "moving_line": ({
-            "line": round_tenth(m["ou_line"]),
-            "text": ou_text(round_tenth(m["ou_line"]), m["ou_unit"]),
+            "line": round_tenth(m["ou_line"]),  # for display
+            "exact": exact_line(m["ou_line"]),
+            "text": line_text(m["ou_line"], m["ou_unit"]),
             "unit": m["ou_unit"] or "",
             "step": float(m["line_step"]),
             "min": m["line_min"],
@@ -1383,7 +1391,7 @@ def snapshot_prices(db, market_id, b):
     m = db.execute("SELECT ou_line, line_step FROM markets WHERE id = ?", (market_id,)).fetchone()
     if is_moving_line(m):
         db.execute("INSERT INTO price_history (market_id, prices, created_at) VALUES (?, ?, ?)",
-                   (market_id, json.dumps([round_tenth(m["ou_line"])]), now_str()))
+                   (market_id, json.dumps([exact_line(m["ou_line"])]), now_str()))
         return
     outs = get_outcomes(db, market_id)
     ps = lmsr.prices([o["shares"] for o in outs], b)
@@ -1645,7 +1653,7 @@ def refund_user_in_market(db, user_id, market_id, reason="Refund"):
             "SELECT side, stake FROM line_bets WHERE user_id = ? AND market_id = ? AND status = 'open'",
             (user_id, market_id),
         ).fetchall()
-        cur_line = round_tenth(m["ou_line"])
+        cur_line = exact_line(m["ou_line"])
         step = float(m["line_step"])
         for b_row in open_bets:
             delta = step * (float(b_row["stake"]) / 100.0)
@@ -2624,7 +2632,7 @@ def _apply_line_bet(db, m, outs, user, side, stake, via=""):
         pay_entry_fee(db, m, uid, user["username"], fee)
     now = now_str()
     t = late_multiplier(m)
-    line_txt = ou_text(q["locked_line"], m["ou_unit"])
+    line_txt = line_text(q["locked_line"], m["ou_unit"])
     side_title = "Over" if side == "over" else "Under"
     outcome_id = outs[0]["id"] if side == "over" else outs[1]["id"]
     db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (q["stake"], uid))
@@ -2679,11 +2687,11 @@ def execute_line_bet(db, user_id, market_id, side, stake, worst_line=None):
             if side == "over" and preview["locked_line"] > worst_line + 1e-9:
                 raise TradeError(
                     f"The line moved while you were looking — this bet would now lock at "
-                    f"{ou_text(preview['locked_line'], m['ou_unit'])}. Reload and try again.")
+                    f"{line_text(preview['locked_line'], m['ou_unit'])}. Reload and try again.")
             if side == "under" and preview["locked_line"] < worst_line - 1e-9:
                 raise TradeError(
                     f"The line moved while you were looking — this bet would now lock at "
-                    f"{ou_text(preview['locked_line'], m['ou_unit'])}. Reload and try again.")
+                    f"{line_text(preview['locked_line'], m['ou_unit'])}. Reload and try again.")
         res = _apply_line_bet(db, m, outs, user, side, stake)
         snapshot_prices(db, market_id, m["b"])
         process_line_limit_orders(db, market_id)
@@ -2694,8 +2702,8 @@ def execute_line_bet(db, user_id, market_id, side, stake, worst_line=None):
             if paid:
                 bonus_note = f" Black Friday bonus: +Ⓜ{paid:,.0f}!"
         side_title = "Over" if side == "over" else "Under"
-        line_txt = ou_text(res["locked_line"], m["ou_unit"])
-        new_txt = ou_text(res["new_line"], m["ou_unit"])
+        line_txt = line_text(res["locked_line"], m["ou_unit"])
+        new_txt = line_text(res["new_line"], m["ou_unit"])
         fee_bits = []
         if res["fee"]:
             fee_bits.append(f"Ⓜ{res['fee']:,.0f} entry fee")
@@ -2730,7 +2738,7 @@ def cashout_line_bet(db, user_id, bet_id):
         now = now_str()
         t = late_multiplier(m)
         side_title = "Over" if bet["side"] == "over" else "Under"
-        line_txt = ou_text(bet["locked_line"], m["ou_unit"])
+        line_txt = line_text(bet["locked_line"], m["ou_unit"])
         outcome_id = outs[0]["id"] if bet["side"] == "over" else outs[1]["id"]
         db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (q["new_line"], m["id"]))
         db.execute("UPDATE line_bets SET status = 'cashed_out', payout = ?, closed_at = ? WHERE id = ?",
@@ -2759,7 +2767,7 @@ def cashout_line_bet(db, user_id, bet_id):
         snapshot_prices(db, m["id"], m["b"])
         process_line_limit_orders(db, m["id"])
         db.execute("COMMIT")
-        new_txt = ou_text(q["new_line"], m["ou_unit"])
+        new_txt = line_text(q["new_line"], m["ou_unit"])
         late_txt = f" (minus Ⓜ{q['late']:,.2f} late fee)" if q["late"] else ""
         return f"Cashed out {side_title} {line_txt} for Ⓜ{q['gross']:,.2f}{late_txt}. Line is now {new_txt}."
     except Exception:
@@ -2831,7 +2839,7 @@ def process_line_limit_orders(db, market_id, max_steps=50):
         outs = get_outcomes(db, market_id)
         if len(outs) < 2:
             break
-        cur_line = round_tenth(m["ou_line"])
+        cur_line = exact_line(m["ou_line"])
         orders = db.execute(
             "SELECT * FROM limit_orders WHERE market_id = ? AND status = 'open' AND target_line IS NOT NULL ORDER BY id ASC",
             (market_id,),
@@ -2911,7 +2919,7 @@ def place_line_limit_order(db, user_id, market_id, outcome_id, stake, target_lin
         my_fills = [f for f in fills if f["order_id"] == oid]
         filled_stake = sum(f["stake"] for f in my_fills)
         if order["status"] == "filled":
-            locked_txt = ou_text(my_fills[-1]["locked_line"], m["ou_unit"])
+            locked_txt = line_text(my_fills[-1]["locked_line"], m["ou_unit"])
             return f"Limit bet filled immediately: Ⓜ{filled_stake:,.2f} on {side_title} {locked_txt} (target {tl_txt})."
         if my_fills:
             return (f"Limit bet partially filled (Ⓜ{filled_stake:,.2f} on {side_title}). "
@@ -2949,7 +2957,7 @@ def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False)
             ).fetchall()
             winners_count = 0
             for bet in open_bets:
-                line_txt = ou_text(bet["locked_line"], m["ou_unit"])
+                line_txt = line_text(bet["locked_line"], m["ou_unit"], actual)
                 side_title = "Over" if bet["side"] == "over" else "Under"
                 if abs(float(actual) - float(bet["locked_line"])) < 1e-9:
                     payout = cents(bet["stake"])
@@ -4519,10 +4527,11 @@ def market(mid):
             cashout = (quote_moving_line_cashout(m, lb, move_line=True)
                        if lb["status"] == "open" and b["state"] == "open" else None)
             if cashout is not None:
-                cashout["new_line_text"] = ou_text(cashout["new_line"], m["ou_unit"])
+                cashout["new_line_text"] = line_text(cashout["new_line"], m["ou_unit"])
             item = {
                 **dict(lb),
-                "line_text": ou_text(lb["locked_line"], m["ou_unit"]),
+                "line_text": line_text(lb["locked_line"], m["ou_unit"],
+                                   m["ou_result"] if m["status"] == "resolved" else None),
                 "cashout": cashout,
                 "max_payout": cents(2.0 * lb["stake"]),
             }
@@ -4823,8 +4832,8 @@ def quote():
             entry_fee=q["fee"], creator=fee_payee_name(db, m) if q["fee"] else creator_name(db, m),
             late_fee=q["late"], late_multiplier=late_multiplier(m), late_fee_to=late_to,
             current_line=q["current_line"], locked_line=q["locked_line"], new_line=q["new_line"],
-            locked_text=ou_text(q["locked_line"], m["ou_unit"]),
-            new_text=ou_text(q["new_line"], m["ou_unit"]),
+            locked_text=line_text(q["locked_line"], m["ou_unit"]),
+            new_text=line_text(q["new_line"], m["ou_unit"]),
             avg_price=0.5, new_price=0.5, est_bonus=0.0, unwind=None, buy=None,
         )
     balance = held = None  # logged-out visitors still get a price preview
@@ -4974,7 +4983,8 @@ def portfolio():
                    if lb["status"] == "open" and b["state"] == "open" else None)
         item = {
             **dict(lb), "b": b,
-            "line_text": ou_text(lb["locked_line"], b["m"]["ou_unit"]),
+            "line_text": line_text(lb["locked_line"], b["m"]["ou_unit"],
+                                   b["m"]["ou_result"] if b["m"]["status"] == "resolved" else None),
             "cashout": cashout,
             "max_payout": cents(2.0 * lb["stake"]),
         }

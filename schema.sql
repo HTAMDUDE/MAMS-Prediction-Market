@@ -419,7 +419,7 @@ CREATE TABLE IF NOT EXISTS line_bets (
     market_id   INTEGER NOT NULL REFERENCES markets(id),
     side        TEXT NOT NULL,                     -- over | under
     stake       REAL NOT NULL,                     -- coins wagered (pays 2x stake if right)
-    locked_line REAL NOT NULL,                     -- 1-decimal line locked for this ticket
+    locked_line REAL NOT NULL,                     -- exact line locked for this ticket (rounded only when shown)
     status      TEXT NOT NULL DEFAULT 'open',      -- open | cashed_out | won | lost | push | refunded
     payout      REAL NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,

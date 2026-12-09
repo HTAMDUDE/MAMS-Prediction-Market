@@ -65,6 +65,7 @@
 {% if active_line_bets %}
 <div class="card" id="line-bets">
   <h2>Open moving-line bets <span class="muted small">{{ active_line_bets|length }}</span></h2>
+  <p class="muted small">Cashing out early never pays more than your stake. Lines are shown to 1 decimal place, but bets use the exact line.</p>
   <div class="table-scroll">
   <table class="table stack-mobile">
     <thead><tr><th>Market</th><th>Your line</th><th class="num">Current line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">Cash-out now</th><th></th></tr></thead>

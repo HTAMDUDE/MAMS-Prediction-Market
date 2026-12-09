@@ -124,6 +124,7 @@
     {% if my_line_bets %}
     <div class="card" id="my-line-bets">
       <h2>Your moving-line bets</h2>
+      <p class="muted small">Cashing out early never pays more than your stake. Lines are shown to 1 decimal place, but bets use the exact line.</p>
       <div class="table-scroll">
       <table class="table stack-mobile">
         <thead><tr><th>Your line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">{{ 'Result' if b.state == 'resolved' else 'Cash-out now' }}</th><th></th></tr></thead>
@@ -372,7 +373,7 @@
       {% elif user %}
       <form method="post" action="{{ url_for('trade', mid=b.m.id) }}" id="trade-form"
             data-market="{{ b.m.id }}" data-quote="{{ url_for('quote') }}" data-entry-fee="{{ my_entry_fee }}" data-late-t="{{ late_t }}" data-snipe-rate="{{ LATE_SNIPE_RATE }}"
-            {% if b.moving_line %}data-moving-line="1" data-current-line="{{ b.moving_line.line }}" data-line-unit="{{ b.moving_line.unit }}" data-line-step="{{ b.moving_line.step }}"{% endif %}>
+            {% if b.moving_line %}data-moving-line="1" data-current-line="{{ b.moving_line.exact }}" data-line-unit="{{ b.moving_line.unit }}" data-line-step="{{ b.moving_line.step }}"{% endif %}>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="action" value="buy">
         <input type="hidden" name="side" value="for">
