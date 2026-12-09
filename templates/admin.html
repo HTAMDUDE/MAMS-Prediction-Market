@@ -97,6 +97,19 @@
     {% endif %}
   </div>
 </div>
+<div class="card" id="seasonal-theme">
+  <h2>Seasonal theme</h2>
+  <p class="muted small">The mild winter &amp; holiday theme (frosty accents, festive top stripe, gentle snow) is
+    currently <b>{{ 'on' if winter_theme_on else 'off' }}</b> site-wide. Individual users can also toggle it off for
+    themselves with the ❄️ button in the top bar.</p>
+  <form method="post" action="{{ url_for('admin_winter_theme') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn btn-small {{ 'btn-ghost' if winter_theme_on else '' }}">
+      {{ 'Turn winter theme off site-wide' if winter_theme_on else 'Turn winter theme on site-wide' }}
+    </button>
+  </form>
+</div>
+
 <div class="card" id="announcement">
   <h2>Site announcement</h2>
   <p class="muted small">Shown to everyone under the top bar (up to 300 characters). People see a new one on their next page load.</p>

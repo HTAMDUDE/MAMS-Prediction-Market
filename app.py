@@ -3005,6 +3005,7 @@ AUDIT_ACTIONS = {
     "user.password_reset": "Reset a password",
     "user.delete": "Deleted an account",
     "site.announcement": "Changed the site announcement",
+    "site.winter_theme": "Toggled the winter seasonal theme",
     "user.auto_hold": "Automatically held a new account for review",
     "user.hold": "Held an account for review",
     "user.approve": "Approved an account",
@@ -3104,6 +3105,7 @@ def inject_globals():
             "SCHOOL_TZ": os.environ.get("TZ", "America/New_York"),
             "announcement": get_setting(get_db(), "announcement"),
             "lottery_banner": get_setting(get_db(), "lottery_banner"),
+            "winter_theme_on": winter_theme_enabled(get_db()),
             "celebrate": session.pop("celebrate", None),
             "owner_id": g.get("owner_id"), "is_owner": is_owner(),
             "CURRENCY": CURRENCY, "DAILY_BONUS": DAILY_BONUS, "CATEGORIES": CATEGORIES,
@@ -6866,6 +6868,25 @@ def admin_feature(mid):
 
 
 ANNOUNCEMENT_MAX = 300
+
+
+def winter_theme_enabled(db):
+    """True when the seasonal winter theme is enabled site-wide (default on; toggleable in Admin or via env)."""
+    if os.environ.get("MAMS_WINTER_THEME", "").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    val = get_setting(db, "winter_theme")
+    return val != "off"
+
+
+@app.post("/admin/winter-theme")
+@admin_required
+def admin_winter_theme():
+    db = get_db()
+    new_val = "off" if winter_theme_enabled(db) else "on"
+    set_setting(db, "winter_theme", new_val)
+    log_audit("site.winter_theme", "site", "winter_theme", "Winter theme", f"Turned {new_val}")
+    flash(f"Winter seasonal theme turned {new_val} site-wide.", "success")
+    return redirect(url_for("admin") + "#seasonal-theme")
 
 
 @app.post("/admin/announcement")

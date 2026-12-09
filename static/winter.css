@@ -1,0 +1,123 @@
+/* Mild winter / seasonal / Christmas theme for MAMS Prediction Market.
+   All visual overrides are scoped to html[data-winter="on"] so toggling off
+   restores the standard WPI theme immediately with zero leftover styles. */
+
+.winter-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--t1) var(--ease), border-color var(--t1) var(--ease),
+              transform var(--t1) var(--ease), opacity var(--t1) var(--ease);
+}
+.winter-toggle:hover {
+  border-color: var(--line-strong);
+  transform: scale(1.06);
+}
+.winter-toggle[aria-pressed="false"] {
+  opacity: .55;
+  filter: grayscale(1);
+}
+
+/* Frosty light-mode palette tint (keeps --yes / --no trading colours crisp and legible) */
+html[data-winter="on"] {
+  --canvas: #f2f6fb;
+  --surface: #ffffff;
+  --surface-2: #eaf1f8;
+  --surface-3: #dde7f2;
+  --line: #d8e3ef;
+  --line-strong: #bfd0e3;
+  --winter-pine: #145a3e;
+  --winter-frost: #dbeafe;
+  --winter-gold: #c99a1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-winter="on"] {
+    --canvas: #070b12;
+    --surface: #0e141f;
+    --surface-2: #151e2c;
+    --surface-3: #1e2a3d;
+    --line: #223044;
+    --line-strong: #324662;
+    --winter-pine: #2e8b64;
+    --winter-frost: #16263d;
+    --winter-gold: #e2b43c;
+  }
+}
+
+/* Subtle frosty sky glow at the top of the page */
+html[data-winter="on"] body {
+  background-image: radial-gradient(ellipse 100% 340px at 50% 0%,
+    color-mix(in srgb, var(--winter-frost) 55%, transparent), transparent 72%);
+  background-repeat: no-repeat;
+}
+
+/* Festive 3px holiday garland bar along the very top edge of the topbar */
+html[data-winter="on"] .topbar {
+  border-top: 3px solid transparent;
+  border-image: linear-gradient(90deg,
+    var(--brand) 0%, var(--brand) 22%,
+    var(--winter-pine) 22%, var(--winter-pine) 48%,
+    var(--winter-gold) 48%, var(--winter-gold) 54%,
+    var(--winter-pine) 54%, var(--winter-pine) 78%,
+    var(--brand) 78%, var(--brand) 100%) 1 0 0 0;
+  background: color-mix(in srgb, var(--surface) 88%, var(--winter-frost));
+}
+
+html[data-winter="on"] .winter-toggle[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--winter-frost) 70%, var(--surface));
+  border-color: color-mix(in srgb, #60a5fa 45%, var(--line));
+  opacity: 1;
+  filter: none;
+}
+
+/* Subtle pine & frost accents on hero, spotlight, and cards */
+html[data-winter="on"] .hero,
+html[data-winter="on"] .spot-card {
+  border-color: color-mix(in srgb, var(--winter-pine) 24%, var(--line));
+  box-shadow: var(--shadow-1), inset 0 1px 0 color-mix(in srgb, #ffffff 65%, transparent);
+}
+
+html[data-winter="on"] .card {
+  box-shadow: 0 1px 3px rgba(15, 35, 65, .05);
+}
+
+/* Tiny seasonal snowflake flourish next to the brand mark */
+html[data-winter="on"] .brand-text::after {
+  content: " ❄";
+  font-size: .78em;
+  color: color-mix(in srgb, #3b82f6 55%, var(--muted));
+  font-weight: 400;
+  opacity: .8;
+}
+
+/* Subtle festive divider on footer */
+html[data-winter="on"] .footer {
+  border-top-color: color-mix(in srgb, var(--winter-pine) 25%, var(--line));
+}
+
+/* Non-intrusive snowfall canvas overlay */
+#winter-snow {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 40;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #winter-snow {
+    display: none;
+  }
+}
