@@ -1,12 +1,13 @@
 {# Shared market fields. Expects `form` (dict-like). #}
 {% set typed = (form.outcomes or 'Yes\nNo').splitlines()|map('trim')|map('lower')|list %}
-{% set kind = form.kind or ('overunder' if form.ou_line else ('yesno' if typed == ['yes', 'no'] else 'multi')) %}
-{% set rules_labels = {'yesno': 'Resolves YES if…', 'overunder': 'What number is measured, and how', 'multi': 'How the winner is decided'} %}
+{% set kind = form.kind or ('movingline' if form.line_step else ('overunder' if form.ou_line else ('yesno' if typed == ['yes', 'no'] else 'multi'))) %}
+{% set rules_labels = {'yesno': 'Resolves YES if…', 'overunder': 'What number is measured, and how', 'movingline': 'What number is measured, and how', 'multi': 'How the winner is decided'} %}
 <div class="field">
   <span>Type of market</span>
   <div class="seg kind-seg" role="radiogroup">
     <label><input type="radio" name="kind" value="yesno" {{ 'checked' if kind == 'yesno' }}><span>Yes / No</span></label>
     <label><input type="radio" name="kind" value="overunder" {{ 'checked' if kind == 'overunder' }}><span>Over / Under</span></label>
+    <label><input type="radio" name="kind" value="movingline" {{ 'checked' if kind == 'movingline' }}><span>Moving line</span></label>
     <label><input type="radio" name="kind" value="multi" {{ 'checked' if kind == 'multi' }}><span>Multiple choice</span></label>
   </div>
 </div>
@@ -14,15 +15,34 @@
   <input name="question" maxlength="200" required value="{{ form.question or '' }}"
          placeholder="Will MAMS win the regional Science Bowl?">
 </label>
-<div class="row" data-ou-only {{ 'hidden' if kind != 'overunder' }}>
-  <label class="field"><span>Line</span>
-    <input name="ou_line" inputmode="decimal" value="{{ form.ou_line or '' }}" placeholder="85 or 50.5"
-           {{ 'required' if kind == 'overunder' else 'disabled' }}>
+<div class="row" data-ou-only {{ 'hidden' if kind not in ('overunder', 'movingline') }}>
+  <label class="field"><span data-line-label>{{ 'Starting line (1 decimal max)' if kind == 'movingline' else 'Line' }}</span>
+    <input name="ou_line" inputmode="decimal" value="{{ form.ou_line or '' }}" placeholder="80 or 80.5"
+           {{ 'required' if kind in ('overunder', 'movingline') else 'disabled' }}>
   </label>
   <label class="field"><span>Unit <em class="muted">(optional)</em></span>
     <input name="ou_unit" maxlength="15" value="{{ form.ou_unit or '' }}" placeholder="%, minutes, points"
-           {{ 'disabled' if kind != 'overunder' }}>
+           {{ 'disabled' if kind not in ('overunder', 'movingline') }}>
   </label>
+</div>
+<div data-ml-only {{ 'hidden' if kind != 'movingline' }}>
+  <div class="row">
+    <label class="field"><span>Line move per Ⓜ100 <em class="muted">(optional, default 1)</em></span>
+      <input type="number" name="line_step" inputmode="decimal" min="0.01" max="1000" step="any"
+             value="{{ form.line_step or '' }}" placeholder="1"
+             {{ 'disabled' if kind != 'movingline' }}>
+    </label>
+    <label class="field"><span>Min line <em class="muted">(optional)</em></span>
+      <input name="line_min" inputmode="decimal" step="0.1" value="{{ form.line_min or '' }}" placeholder="e.g. 0"
+             {{ 'disabled' if kind != 'movingline' }}>
+    </label>
+    <label class="field"><span>Max line <em class="muted">(optional)</em></span>
+      <input name="line_max" inputmode="decimal" step="0.1" value="{{ form.line_max or '' }}" placeholder="e.g. 100"
+             {{ 'disabled' if kind != 'movingline' }}>
+    </label>
+  </div>
+  <p class="muted small">Always 50/50 (Ⓜ1 pays Ⓜ2 if right, exact tie refunds). Leave line move blank for the default
+    (±1 per Ⓜ100). Betting Over pushes the line up and Under pushes it down (rounded to 0.1). Traders can cash out early at any time.</p>
 </div>
 <div data-stock-only {{ 'hidden' if kind != 'overunder' or form.category != 'Stocks' }}>
   <div class="row">
@@ -38,14 +58,15 @@
   <p class="muted small">Stocks over/unders resolve themselves: Over wins if the stock's official close is above the line.
     The price date defaults to the day betting closes (the next day if betting closes after 4:00 pm).</p>
 </div>
-<p class="muted small" data-ou-only {{ 'hidden' if kind != 'overunder' }}>People bet whether the real number will be
+<p class="muted small" data-fixed-ou-only {{ 'hidden' if kind != 'overunder' }}>People bet whether the real number will be
   over or under the line. Tip: a line ending in .5 (like 50.5) can't be hit exactly, so there's never a tie.</p>
 <label class="field"><span data-rules-label>{{ rules_labels[kind] }}</span>
   <textarea name="description" rows="3" required minlength="20" maxlength="2000"
             data-yesno-placeholder="Resolves YES if the official results list MAMS in first place."
             data-multi-placeholder="The winner is the month of the first full-day weather cancellation."
             data-overunder-placeholder="The class average on the November physics test, as announced by the teacher."
-            placeholder="{{ {'yesno': 'Resolves YES if the official results list MAMS in first place.', 'overunder': 'The class average on the November physics test, as announced by the teacher.', 'multi': 'The winner is the month of the first full-day weather cancellation.'}[kind] }}">{{ form.description or '' }}</textarea>
+            data-movingline-placeholder="The class average on the November physics test, as announced by the teacher."
+            placeholder="{{ {'yesno': 'Resolves YES if the official results list MAMS in first place.', 'overunder': 'The class average on the November physics test, as announced by the teacher.', 'movingline': 'The class average on the November physics test, as announced by the teacher.', 'multi': 'The winner is the month of the first full-day weather cancellation.'}[kind] }}">{{ form.description or '' }}</textarea>
 </label>
 <label class="field"><span>Source <em class="muted">(where will the answer be published?)</em></span>
   <input name="rules_source" maxlength="300" value="{{ form.rules_source or '' }}"
