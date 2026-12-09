@@ -13,6 +13,7 @@ import sqlite3
 import smtplib
 import socket
 import ssl
+import sys
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -7677,4 +7678,13 @@ def error_page(e):
 
 
 if __name__ == "__main__":
+    # Local runs only (the deployed site imports app via WSGI): add the sample markets so the site isn't empty.
+    # seed.py imports `app`, so point that name at this module instead of loading a second copy.
+    sys.modules.setdefault("app", sys.modules[__name__])
+    import seed
+    _seed_db = connect()
+    _added = seed.add_samples(_seed_db)
+    _seed_db.close()
+    if _added:
+        print(f"Added {_added} sample market(s).")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), debug=os.environ.get("FLASK_DEBUG") == "1")

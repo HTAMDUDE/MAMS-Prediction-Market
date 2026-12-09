@@ -88,8 +88,7 @@ git clone <this repo's URL>
 cd <repo folder>
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python seed.py        # optional: adds 5 example markets
-.venv/bin/python app.py         # http://localhost:8000
+.venv/bin/python app.py         # http://localhost:8000 (also adds the example markets from seed.py)
 ```
 
 Other people on the same network can open `http://<your-computer's-IP>:8000`.
