@@ -1,0 +1,368 @@
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime, timedelta
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ["MAMS_DB"] = os.path.join(tempfile.mkdtemp(), "test_moving_line.db")
+
+import app as appmod  # noqa: E402
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    old_db = appmod.DB_PATH
+    appmod.DB_PATH = str(tmp_path / "moving_line.db")
+    monkeypatch.setattr(appmod, "OWNER_USERNAME", "")
+    appmod.init_db()
+    appmod.app.config["TESTING"] = True
+    appmod.clear_rate_limits()
+    try:
+        yield appmod.app.test_client()
+    finally:
+        appmod.DB_PATH = old_db
+
+
+def future(days=2):
+    return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def past(hours=2):
+    return (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def csrf(resp):
+    return re.search(r'name="csrf_token" value="([0-9a-f]+)"', resp.get_data(as_text=True)).group(1)
+
+
+def make_user(name, balance=1000.0, is_admin=0):
+    db = appmod.connect()
+    cur = db.execute(
+        "INSERT INTO users (username, password_hash, balance, is_admin, created_at, email, email_verified) "
+        "VALUES (?, ?, ?, ?, ?, ?, 1)",
+        (name, appmod.generate_password_hash("secret1"), balance, is_admin, appmod.now_str(), f"{name}@example.com"),
+    )
+    db.commit()
+    uid = cur.lastrowid
+    db.close()
+    return uid
+
+
+def login(client, username, password="secret1"):
+    r = client.get("/login")
+    return client.post("/login", data={"username": username, "password": password, "csrf_token": csrf(r)},
+                       follow_redirects=True)
+
+
+def make_ml_market(line=80.0, unit="%", step=1.0, lo=None, hi=None, closes_at=None, created_by=None):
+    db = appmod.connect()
+    mid = appmod.create_market(
+        db, "What will the physics test average be?",
+        "The official class average announced by the teacher in Canvas.",
+        "Classes", closes_at or future(), ["Over", "Under"], appmod.market_b(2),
+        created_by=created_by, ou_line=appmod.round_tenth(line), ou_unit=unit,
+        line_step=step, line_min=lo, line_max=hi,
+    )
+    db.close()
+    return mid
+
+
+def test_exact_line_movement_and_rounded_display(env):
+    u1 = make_user("alice", 2000.0)
+    mid = make_ml_market(line=80.0, step=1.0, lo=0.0, hi=100.0)
+
+    db = appmod.connect()
+    # Bet Ⓜ500 on Over -> delta = 5.0 -> new line 85.0, midpoint locked = 82.5
+    appmod.execute_line_bet(db, u1, mid, "over", 500.0)
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    bet = db.execute("SELECT * FROM line_bets WHERE market_id = ?", (mid,)).fetchone()
+    assert m["ou_line"] == 85.0
+    assert bet["locked_line"] == 82.5
+    assert bet["stake"] == 500.0
+
+    # Bet Ⓜ33 on Under -> delta = 0.33 -> 85.0 - 0.33 = 84.67, stored exactly; midpoint locked = 84.835
+    appmod.execute_line_bet(db, u1, mid, "under", 33.0)
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    bet2 = db.execute("SELECT * FROM line_bets WHERE market_id = ? ORDER BY id DESC LIMIT 1", (mid,)).fetchone()
+    assert m["ou_line"] == 84.67
+    assert bet2["locked_line"] == 84.835
+    # People only see 1 decimal place
+    b = appmod.bundle(db, m)
+    assert b["moving_line"]["text"] == b["ou"]["text"] == "84.7%"
+    assert appmod.line_text(bet2["locked_line"], "%") == "84.8%"
+
+    # Clamping at max bound (100.0)
+    u2 = make_user("whale", 5000.0)
+    appmod.execute_line_bet(db, u2, mid, "over", 3000.0)
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    assert m["ou_line"] == 100.0
+    db.close()
+
+
+def test_no_free_middle_and_no_cashout_arbitrage(env):
+    alice = make_user("alice", 2000.0)
+    bob = make_user("bob", 2000.0)
+    mid = make_ml_market(line=80.0, step=2.0)
+
+    db = appmod.connect()
+    # Alice bets Ⓜ100 Over -> line moves 80.0 -> 82.0, locked at 81.0
+    appmod.execute_line_bet(db, alice, mid, "over", 100.0)
+    bet_id = db.execute("SELECT id FROM line_bets WHERE user_id = ?", (alice,)).fetchone()["id"]
+    bal_after_bet = db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()["balance"]
+    assert bal_after_bet == 1900.0
+
+    # Immediate cash-out must NEVER mint coins (<= stake)
+    appmod.cashout_line_bet(db, alice, bet_id)
+    bal_after_cashout = db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()["balance"]
+    assert bal_after_cashout <= 2000.0
+    m = db.execute("SELECT ou_line FROM markets WHERE id = ?", (mid,)).fetchone()
+    assert m["ou_line"] == 80.0  # line moved back to 80.0
+
+    # Now Alice bets Over Ⓜ100 (locks 81.0, line -> 82.0), then Bob bets Over Ⓜ400 (line -> 90.0)
+    appmod.execute_line_bet(db, alice, mid, "over", 100.0)
+    bet2 = db.execute("SELECT * FROM line_bets WHERE user_id = ? AND status = 'open'", (alice,)).fetchone()
+    appmod.execute_line_bet(db, bob, mid, "over", 400.0)
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    assert m["ou_line"] == 90.0
+
+    # Line moved strongly in Alice's favor -> cash-out is capped at the stake, however far it moved
+    q_fav = appmod.quote_moving_line_cashout(m, bet2, move_line=True)
+    assert q_fav["p_win"] > 0.5
+    assert q_fav["gross"] == 100.0
+
+    # Net worth includes Alice's open bet value
+    worth_alice = appmod.net_worths(db)[alice]
+    assert worth_alice > bal_after_cashout - 100.0
+    db.close()
+
+
+def _line(db, mid):
+    return db.execute("SELECT ou_line FROM markets WHERE id = ?", (mid,)).fetchone()["ou_line"]
+
+
+def test_small_bets_move_the_line_like_one_big_bet(env):
+    alice = make_user("alice", 1000.0)
+    split, whole = make_ml_market(line=85.0), make_ml_market(line=85.0)
+    db = appmod.connect()
+    for _ in range(50):
+        appmod.execute_line_bet(db, alice, split, "over", 4.0)
+    appmod.execute_line_bet(db, alice, whole, "over", 200.0)
+    assert _line(db, split) == _line(db, whole) == 87.0
+    avg = db.execute("SELECT AVG(locked_line) FROM line_bets WHERE market_id = ?", (split,)).fetchone()[0]
+    assert avg == pytest.approx(86.0)  # same average line as the single bet
+    db.close()
+
+
+@pytest.mark.parametrize("stakes", [[4.0] * 100 + [600.0], [800.0, 200.0], [200.0, 800.0], [5000.0, 1000.0]])
+@pytest.mark.parametrize("side", ["over", "under"])
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_pushing_the_line_then_cashing_out_never_profits(env, stakes, side, newest_first):
+    # Two accounts working together, so it also covers pushing the line for a friend
+    users = [make_user("alice", 10000.0), make_user("bob", 10000.0)]
+    mid = make_ml_market(line=85.0)
+    db = appmod.connect()
+    for i, stake in enumerate(stakes):
+        appmod.execute_line_bet(db, users[i == len(stakes) - 1], mid, side, stake)
+    bets = db.execute("SELECT id, user_id FROM line_bets ORDER BY id").fetchall()
+    for bet in reversed(bets) if newest_first else bets:
+        appmod.cashout_line_bet(db, bet["user_id"], bet["id"])
+    assert db.execute("SELECT SUM(balance) FROM users").fetchone()[0] <= 20000.0
+    assert _line(db, mid) == 85.0
+    db.close()
+
+
+def test_near_tie_settles_on_the_exact_line_and_shows_it(env):
+    alice = make_user("alice", 1000.0)
+    mid = make_ml_market(line=85.0)
+    db = appmod.connect()
+    appmod.execute_line_bet(db, alice, mid, "over", 4.0)  # locks 85.02, shown as 85% while open
+    db.execute("UPDATE markets SET ou_result = 85.0 WHERE id = ?", (mid,))
+    appmod.resolve_market(db, mid, appmod.get_outcomes(db, mid)[1]["id"])
+    assert db.execute("SELECT status FROM line_bets").fetchone()["status"] == "lost"
+    detail = " ".join(str(v) for v in tuple(db.execute("SELECT * FROM activity WHERE kind = 'loss'").fetchone()))
+    assert "Over 85.02%" in detail
+    db.close()
+
+
+def test_moving_line_limit_orders(env):
+    alice = make_user("alice", 1000.0)
+    bob = make_user("bob", 1000.0)
+    mid = make_ml_market(line=80.0, step=1.0)
+
+    db = appmod.connect()
+    outs = appmod.get_outcomes(db, mid)
+    over_id, under_id = outs[0]["id"], outs[1]["id"]
+
+    # Alice places Over limit at <= 78.0 for Ⓜ100 (line is 80.0 -> sits open)
+    msg = appmod.place_line_limit_order(db, alice, mid, over_id, 100.0, 78.0)
+    assert "placed" in msg.lower()
+    lo = db.execute("SELECT * FROM limit_orders WHERE user_id = ?", (alice,)).fetchone()
+    assert lo["status"] == "open"
+    assert lo["target_line"] == 78.0
+
+    # Bob bets Under Ⓜ300 -> pushes line from 80.0 down to 77.0 -> triggers Alice's Over limit!
+    appmod.execute_line_bet(db, bob, mid, "under", 300.0)
+    lo = db.execute("SELECT * FROM limit_orders WHERE user_id = ?", (alice,)).fetchone()
+    assert lo["status"] == "filled"
+    alice_bet = db.execute("SELECT * FROM line_bets WHERE user_id = ?", (alice,)).fetchone()
+    assert alice_bet is not None
+    assert alice_bet["side"] == "over"
+    assert alice_bet["locked_line"] <= 78.0
+    assert alice_bet["stake"] == 100.0
+
+    # Marketable Under limit (line is 78.0, Under target <= 78.0 fills immediately)
+    msg2 = appmod.place_line_limit_order(db, alice, mid, under_id, 50.0, 77.0)
+    assert "filled immediately" in msg2.lower()
+    db.close()
+
+
+def test_per_ticket_resolution_win_loss_push(env):
+    alice = make_user("alice", 1000.0)
+    bob = make_user("bob", 1000.0)
+    carol = make_user("carol", 1000.0)
+    mid = make_ml_market(line=80.0, step=1.0)
+
+    db = appmod.connect()
+    # Alice bets Over Ⓜ200: 80.0 -> 82.0, locked at 81.0
+    appmod.execute_line_bet(db, alice, mid, "over", 200.0)
+    # Bob bets Over Ⓜ200: 82.0 -> 84.0, locked at 83.0
+    appmod.execute_line_bet(db, bob, mid, "over", 200.0)
+    # Carol bets Under Ⓜ200: 84.0 -> 82.0, locked at 83.0
+    appmod.execute_line_bet(db, carol, mid, "under", 200.0)
+
+    # Actual measured value = 83.0 (equals Bob's and Carol's locked line -> both push; Alice wins Over 81.0!)
+    outs = appmod.get_outcomes(db, mid)
+    db.execute("UPDATE markets SET ou_result = 83.0 WHERE id = ?", (mid,))
+    db.commit()
+    appmod.resolve_market(db, mid, outs[0]["id"])
+
+    bal = {r["id"]: r["balance"] for r in db.execute("SELECT id, balance FROM users")}
+    assert bal[alice] == 1200.0  # 1000 - 200 + 400
+    assert bal[bob] == 1000.0    # 1000 - 200 + 200 (push)
+    assert bal[carol] == 1000.0  # 1000 - 200 + 200 (push)
+
+    statuses = {r["user_id"]: r["status"] for r in db.execute("SELECT user_id, status FROM line_bets WHERE market_id = ?", (mid,))}
+    assert statuses[alice] == "won"
+    assert statuses[bob] == "pushed"
+    assert statuses[carol] == "pushed"
+    db.close()
+
+
+def test_cancel_market_refunds_line_bets(env):
+    alice = make_user("alice", 1000.0)
+    mid = make_ml_market(line=80.0, step=1.0)
+    db = appmod.connect()
+    appmod.execute_line_bet(db, alice, mid, "over", 150.0)
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()["balance"] == 850.0
+    appmod.cancel_market(db, mid)
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()["balance"] == 1000.0
+    st = db.execute("SELECT status FROM line_bets WHERE market_id = ?", (mid,)).fetchone()["status"]
+    assert st == "refunded"
+    db.close()
+
+
+def test_http_routes_and_quote_and_cashout(env):
+    make_user("admin", 2000.0, is_admin=1)
+    make_user("trader", 1000.0)
+    mid = make_ml_market(line=80.0, unit="%", step=1.0)
+
+    login(env, "trader")
+    r = env.get(f"/market/{mid}")
+    assert r.status_code == 200
+    body = r.get_data(as_text=True)
+    assert "Moving Line" in body
+    assert "80%" in body
+
+    db = appmod.connect()
+    over_id = appmod.get_outcomes(db, mid)[0]["id"]
+    db.close()
+
+    # /api/quote returns moving_line payload
+    q = env.get(f"/api/quote?market={mid}&outcome={over_id}&action=buy&value=200").get_json()
+    assert q["ok"] is True
+    assert q["moving_line"] is True
+    assert q["locked_line"] == 81.0
+    assert q["new_line"] == 82.0
+    assert q["shares"] == 400.0
+
+    # Place bet via POST /market/<mid>/trade
+    tok = csrf(r)
+    r2 = env.post(f"/market/{mid}/trade", data={
+        "csrf_token": tok, "outcome_id": over_id, "action": "buy",
+        "order_type": "market", "value": "200", "worst_line": "81.0",
+    }, follow_redirects=True)
+    assert r2.status_code == 200
+    assert "Over 81%" in r2.get_data(as_text=True)
+
+    # Check portfolio renders open moving-line bet
+    rp = env.get("/portfolio")
+    assert rp.status_code == 200
+    assert "Open moving-line bets" in rp.get_data(as_text=True)
+
+    # Cash out via POST /line-bets/<bid>/cashout
+    db = appmod.connect()
+    bid = db.execute("SELECT id FROM line_bets WHERE market_id = ?", (mid,)).fetchone()["id"]
+    db.close()
+    r3 = env.post(f"/line-bets/{bid}/cashout", data={"csrf_token": csrf(rp)}, follow_redirects=True)
+    assert r3.status_code == 200
+    assert "Cashed out" in r3.get_data(as_text=True)
+
+
+def test_custom_line_step_and_sell_tab_and_standard_cashout(env):
+    # Custom line_step parsing (accepts arbitrary positive values, rejects invalid)
+    ml, err = appmod.parse_moving_line_fields({"ou_line": "80.0", "ou_unit": "%", "line_step": "1.75"})
+    assert err is None and ml["line_step"] == 1.75
+    _, err_bad = appmod.parse_moving_line_fields({"ou_line": "80.0", "line_step": "0"})
+    assert err_bad is not None
+
+    make_user("trader", 1000.0)
+    mid = make_ml_market(line=80.0, unit="%", step=1.75)
+    login(env, "trader")
+
+    db = appmod.connect()
+    over_id = appmod.get_outcomes(db, mid)[0]["id"]
+    db.close()
+
+    r = env.get(f"/market/{mid}")
+    r2 = env.post(f"/market/{mid}/trade", data={
+        "csrf_token": csrf(r), "outcome_id": over_id, "action": "buy",
+        "order_type": "market", "value": "100",
+    }, follow_redirects=True)
+    assert r2.status_code == 200
+    assert 'id="ml-sell-bet"' in r2.get_data(as_text=True)
+
+    # Sell via the standard Sell tab (POST /market/<mid>/trade with action=sell & bet_id)
+    db = appmod.connect()
+    bid = db.execute("SELECT id FROM line_bets WHERE market_id = ?", (mid,)).fetchone()["id"]
+    db.close()
+    r3 = env.post(f"/market/{mid}/trade", data={
+        "csrf_token": csrf(r2), "action": "sell", "bet_id": bid,
+    }, follow_redirects=True)
+    assert r3.status_code == 200
+    assert "Cashed out" in r3.get_data(as_text=True)
+
+    # Standard Yes/No market: Cash out button sells 100% of held shares
+    db = appmod.connect()
+    std_mid = appmod.create_market(
+        db, "Will it snow tomorrow?", "Official NWS forecast confirms measurable snow at MAMS.",
+        "Other", future(), ["Yes", "No"], appmod.market_b(2),
+    )
+    yes_id = appmod.get_outcomes(db, std_mid)[0]["id"]
+    db.close()
+
+    rs = env.get(f"/market/{std_mid}")
+    rs2 = env.post(f"/market/{std_mid}/trade", data={
+        "csrf_token": csrf(rs), "outcome_id": yes_id, "action": "buy", "value": "100",
+    }, follow_redirects=True)
+    assert "cashout-position" in rs2.get_data(as_text=True)
+    rs3 = env.post(f"/market/{std_mid}/cashout-position", data={
+        "csrf_token": csrf(rs2), "outcome_id": yes_id, "side": "for",
+    }, follow_redirects=True)
+    assert rs3.status_code == 200
+    db = appmod.connect()
+    rem = db.execute("SELECT shares FROM positions WHERE outcome_id = ?", (yes_id,)).fetchone()
+    assert rem is None or rem["shares"] < 1e-6
+    db.close()

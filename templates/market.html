@@ -22,7 +22,11 @@
         {% else %}<span class="status status-cancelled">Cancelled — all bets refunded</span>{% endif %}
       </div>
       <h1 class="question">{{ b.m.question }}</h1>
-      {% if b.ou %}<div class="ou-line">Over / Under {{ b.ou.text }}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>{% endif %}
+      {% if b.moving_line %}
+        <div class="ou-line">Moving Line · 50/50 · moves ±{{ b.moving_line.step|string|replace('.0', '') }} per Ⓜ100{% if b.moving_line.min is not none or b.moving_line.max is not none %} (bounds {% if b.moving_line.min is not none %}{{ b.moving_line.min }}{% else %}−∞{% endif %} to {% if b.moving_line.max is not none %}{{ b.moving_line.max }}{% else %}+∞{% endif %}){% endif %}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
+      {% elif b.ou %}
+        <div class="ou-line">Over / Under {{ b.ou.text }}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
+      {% endif %}
       {% if b.stock %}<p class="muted small stock-rule">📈 {{ b.stock.rule }}</p>{% endif %}
       {% if lottery_info %}
         <p class="muted small stock-rule">
@@ -37,7 +41,12 @@
         </p>
       {% endif %}
 
-      {% if b.binary and live_prices %}
+      {% if b.moving_line and live_prices %}
+        <div class="head-chance">
+          <span class="chance-pct">{{ b.moving_line.text }}</span>
+          <span class="muted">current line · 50/50</span>
+        </div>
+      {% elif b.binary and live_prices %}
         <div class="head-chance">
           <span class="chance-pct" data-count>{{ b.outcomes[0].price|pct }}</span>
           <span class="muted">chance of {{ b.outcomes[0].label if b.ou else 'Yes' }}</span>
@@ -112,6 +121,79 @@
       <p class="rules-foot">Bet on what the rules say, not just the title. <a href="{{ url_for('how_it_works') }}">How markets work</a></p>
     </div>
     {% endif %}
+    {% if my_line_bets %}
+    <div class="card" id="my-line-bets">
+      <h2>Your moving-line bets</h2>
+      <p class="muted small">Cashing out early never pays more than your stake. Lines are shown to 1 decimal place, but bets use the exact line.</p>
+      <div class="table-scroll">
+      <table class="table stack-mobile">
+        <thead><tr><th>Your line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">{{ 'Result' if b.state == 'resolved' else 'Cash-out now' }}</th><th></th></tr></thead>
+        <tbody>
+        {% for lb in my_line_bets %}
+          <tr>
+            <td data-label="Your line"><strong>{{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }}</strong></td>
+            <td class="num" data-label="Stake">Ⓜ{{ lb.stake|money }}</td>
+            <td class="num" data-label="Pays if right">Ⓜ{{ lb.max_payout|money }}</td>
+            <td class="num" data-label="{{ 'Result' if b.state == 'resolved' else 'Cash-out now' }}">
+              {% if lb.status == 'open' %}
+                {% if lb.cashout %}
+                  <span class="{{ 'up' if lb.cashout.gross >= lb.stake else 'down' }}"><b>Ⓜ{{ lb.cashout.gross|money }}</b></span>
+                {% else %}<span class="muted">Open</span>{% endif %}
+              {% elif lb.status == 'won' %}<span class="up"><b>Won Ⓜ{{ lb.payout|money }}</b></span>
+              {% elif lb.status == 'pushed' %}<span class="muted">Push · refunded Ⓜ{{ lb.payout|money }}</span>
+              {% elif lb.status == 'cashed_out' %}<span class="{{ 'up' if lb.payout >= lb.stake else 'down' }}">Cashed out Ⓜ{{ lb.payout|money }}</span>
+              {% elif lb.status == 'refunded' %}<span class="muted">Refunded Ⓜ{{ lb.payout|money }}</span>
+              {% else %}<span class="down">Lost</span>{% endif %}
+            </td>
+            <td class="num">
+              {% if lb.status == 'open' and lb.cashout %}
+              <form method="post" action="{{ url_for('cashout_line_bet_route', bid=lb.id) }}"
+                    data-confirm="Cash out {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} for Ⓜ{{ lb.cashout.gross|money }}{% if lb.cashout.late %} (minus Ⓜ{{ lb.cashout.late|money }} late fee){% endif %}?"
+                    data-confirm-title="Cash out bet?" data-confirm-label="Cash out">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="next" value="{{ url_for('market', mid=b.m.id) }}#my-line-bets">
+                <button class="btn btn-small btn-ghost">Cash out</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if b.moving_line and all_line_bets %}
+    <div class="card" id="positions">
+      <h2>Positions <span class="muted small">{{ all_line_bets|length }} bet{{ '' if all_line_bets|length == 1 else 's' }}</span></h2>
+      <div class="table-scroll">
+      <table class="table stack-mobile">
+        <thead><tr><th>Player</th><th>Locked line</th><th class="num">Stake</th><th class="num">{{ 'Result' if b.m.status == 'resolved' else 'Cash-out value' }}</th></tr></thead>
+        <tbody>
+        {% for lb in all_line_bets %}
+          <tr{% if user and lb.user_id == user.id %} class="is-me"{% endif %}>
+            <td data-label="Player"><strong>{{ lb.username }}</strong>
+              {% if user and lb.user_id == user.id %}<span class="tag pill">you</span>{% endif %}
+              {% if lb.is_admin %}<span class="tag pill">admin</span>{% endif %}
+              {% if lb.user_id == b.m.created_by %}<span class="tag pill">creator</span>{% endif %}</td>
+            <td data-label="Locked line"><strong>{{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }}</strong></td>
+            <td class="num" data-label="Stake">Ⓜ{{ lb.stake|money }}</td>
+            <td class="num" data-label="{{ 'Result' if b.m.status == 'resolved' else 'Cash-out value' }}">
+              {% if lb.status == 'open' and lb.cashout %}<span class="{{ 'up' if lb.cashout.gross >= lb.stake else 'down' }}">Ⓜ{{ lb.cashout.gross|money }}</span>
+              {% elif lb.status == 'won' %}<span class="up">Won Ⓜ{{ lb.payout|money }}</span>
+              {% elif lb.status == 'pushed' %}<span class="muted">Push Ⓜ{{ lb.payout|money }}</span>
+              {% elif lb.status == 'lost' %}<span class="down">Lost</span>
+              {% else %}<span class="muted">—</span>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
+
     {% if my_positions %}
     <div class="card">
       <h2>Your position</h2>
@@ -133,7 +215,7 @@
         {% endfor %}
         </tbody>
         {% else %}
-        <thead><tr><th>Outcome</th><th class="num">Shares</th><th class="num">Spent</th><th class="num" title="What these shares would sell for right now">Sell value</th><th class="num">Pays if right</th></tr></thead>
+        <thead><tr><th>Outcome</th><th class="num">Shares</th><th class="num">Spent</th><th class="num" title="What these shares would sell for right now">Sell value</th><th class="num">Pays if right</th>{% if b.state == 'open' %}<th></th>{% endif %}</tr></thead>
         <tbody>
         {% for p in my_positions %}
           <tr>
@@ -143,6 +225,19 @@
             <td class="num {{ 'up' if p.value >= p.cost else 'down' }}" data-label="Sell value">Ⓜ{{ p.value|money }}</td>
             <td class="num" data-label="Pays if right"><b>Ⓜ{{ p.shares|money }}</b>
               {% if p.est_bonus %}<div class="muted small" title="Your share of what would be left in the pot if this outcome won right now. It changes as people trade.">+ ~Ⓜ{{ p.est_bonus|money }} bonus if it ended now</div>{% endif %}</td>
+            {% if b.state == 'open' %}
+            <td class="num">
+              <form method="post" action="{{ url_for('cashout_position_route', mid=b.m.id) }}"
+                    data-confirm="Sell all {{ p.shares|money }} shares of “{{ p.display_label }}” for ~Ⓜ{{ p.value|money }}?"
+                    data-confirm-title="Cash out position?" data-confirm-label="Cash out">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="outcome_id" value="{{ p.outcome.id }}">
+                <input type="hidden" name="side" value="{{ p.side }}">
+                <input type="hidden" name="next" value="{{ url_for('market', mid=b.m.id) }}">
+                <button class="btn btn-small btn-ghost">Cash out</button>
+              </form>
+            </td>
+            {% endif %}
           </tr>
         {% endfor %}
         </tbody>
@@ -277,16 +372,42 @@
         <p class="muted">{{ block_reason }}</p>
       {% elif user %}
       <form method="post" action="{{ url_for('trade', mid=b.m.id) }}" id="trade-form"
-            data-market="{{ b.m.id }}" data-quote="{{ url_for('quote') }}" data-entry-fee="{{ my_entry_fee }}" data-late-t="{{ late_t }}" data-snipe-rate="{{ LATE_SNIPE_RATE }}">
+            data-market="{{ b.m.id }}" data-quote="{{ url_for('quote') }}" data-entry-fee="{{ my_entry_fee }}" data-late-t="{{ late_t }}" data-snipe-rate="{{ LATE_SNIPE_RATE }}"
+            {% if b.moving_line %}data-moving-line="1" data-current-line="{{ b.moving_line.exact }}" data-line-unit="{{ b.moving_line.unit }}" data-line-step="{{ b.moving_line.step }}"{% endif %}>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="action" value="buy">
         <input type="hidden" name="side" value="for">
         <input type="hidden" name="order_type" value="market">
         <input type="hidden" name="min_out" id="min-out" value="">
+        <input type="hidden" name="worst_line" id="worst-line" value="">
         <div class="seg" data-seg="action">
           <button type="button" data-action="buy" class="active" aria-pressed="true">Buy</button>
           <button type="button" data-action="sell" aria-pressed="false">Sell</button>
         </div>
+        {% if b.moving_line %}
+        {% set open_ml_bets = my_line_bets|selectattr('status', 'equalto', 'open')|list %}
+        <div class="field" id="ml-sell-panel" hidden>
+          {% if open_ml_bets %}
+          <label for="ml-sell-bet">Choose bet to cash out</label>
+          <select name="bet_id" id="ml-sell-bet">
+            {% for lb in open_ml_bets %}
+              <option value="{{ lb.id }}"
+                      data-side="{{ 'Over' if lb.side == 'over' else 'Under' }}"
+                      data-line-text="{{ lb.line_text }}"
+                      data-stake="{{ lb.stake }}"
+                      data-gross="{{ lb.cashout.gross if lb.cashout else 0 }}"
+                      data-late="{{ lb.cashout.late if lb.cashout else 0 }}"
+                      data-net="{{ lb.cashout.net if lb.cashout else 0 }}"
+                      data-new-line="{{ lb.cashout.new_line_text if lb.cashout else b.moving_line.text }}">
+                {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} · Ⓜ{{ lb.stake|money }} stake (cash out Ⓜ{{ (lb.cashout.gross if lb.cashout else 0)|money }})
+              </option>
+            {% endfor %}
+          </select>
+          {% else %}
+          <p class="muted small" style="margin: 0">You don't have any open bets in this market to sell.</p>
+          {% endif %}
+        </div>
+        {% endif %}
         {% if not b.binary %}
         <div class="seg" data-seg="side">
           <button type="button" data-side="for" class="active" aria-pressed="true">For</button>
@@ -301,8 +422,13 @@
           <span class="info-tip" tabindex="0" role="button" aria-label="Market vs Limit orders info">
             <span class="info-icon" aria-hidden="true">i</span>
             <span class="info-pop" role="tooltip">
+              {% if b.moving_line %}
+              <strong>Market bet:</strong> Executes right away at 50/50 and locks your midpoint line.<br><br>
+              <strong>Limit order:</strong> Sets a target line. Over limits trigger when the line drops to or below your target; Under limits trigger when the line rises to or above your target. Cash stays spendable until triggered.
+              {% else %}
               <strong>Market order:</strong> Executes right away at the current market price.<br><br>
               <strong>Limit order:</strong> Sets a target probability (%). Buy limits activate at or below your target %; sell limits activate at or above your target %. Cash stays in your spendable balance until it triggers, and orders won't execute if they would put you into debt.
+              {% endif %}
             </span>
           </span>
         </div>
@@ -319,6 +445,16 @@
             </label>
           {% endfor %}
         </div>
+        {% if b.moving_line %}
+        <div class="field" id="limit-pct-field" hidden>
+          <label for="target-line" id="limit-pct-label">Target line (1 decimal max)</label>
+          <div class="amount-box">
+            <input type="number" name="target_line" id="target-line" step="0.1" placeholder="{{ b.moving_line.line }}" autocomplete="off" inputmode="decimal">
+            {% if b.moving_line.unit %}<span class="suffix" aria-hidden="true">{{ b.moving_line.unit }}</span>{% endif %}
+          </div>
+          <p class="muted small limit-hint" id="limit-hint"></p>
+        </div>
+        {% else %}
         <div class="field" id="limit-pct-field" hidden>
           <label for="limit-pct" id="limit-pct-label">Limit price (%)</label>
           <div class="amount-box">
@@ -327,7 +463,8 @@
           </div>
           <p class="muted small limit-hint" id="limit-hint"></p>
         </div>
-        <div class="field">
+        {% endif %}
+        <div class="field" id="value-field">
           <label for="value" id="value-label">Amount to spend (Ⓜ)</label>
           <div class="amount-box">
             <span class="prefix" id="value-prefix" aria-hidden="true">Ⓜ</span>
@@ -362,7 +499,11 @@
           <div>
             <span class="kind kind-{{ lo.action }}">{{ 'Buy' if lo.action == 'buy' else 'Sell' }}</span>
             <strong>{{ lo.label }}</strong>
+            {% if lo.target_line_text %}
+            <span class="muted small">{{ '≤' if lo.label == 'Over' else '≥' }} {{ lo.target_line_text }}</span>
+            {% else %}
             <span class="muted small">{{ '≤' if lo.action == 'buy' else '≥' }} {{ (lo.limit_price * 100)|round(1) }}%</span>
+            {% endif %}
             <div class="muted small">
               {% if lo.action == 'buy' %}Ⓜ{{ lo.remaining|money }}{% if lo.remaining < lo.amount %} of Ⓜ{{ lo.amount|money }}{% endif %} left
               {% else %}{{ lo.remaining|money }}{% if lo.remaining < lo.amount %} of {{ lo.amount|money }}{% endif %} shares left{% endif %}
@@ -381,17 +522,27 @@
     {% elif b.state == 'resolved' %}
     <div class="card result-card">
       <h2>Result</h2>
-      {% for o in b.outcomes if o.id == b.m.resolved_outcome_id %}<p class="result">{{ o.label }}</p>{% endfor %}
-      <p class="muted small">Every “{% for o in b.outcomes if o.id == b.m.resolved_outcome_id %}{{ o.label }}{% endfor %}” share paid Ⓜ1.
-        {% if b.m.leftover_paid %}The Ⓜ{{ b.m.leftover_paid|money }} left in the pot was shared among the winners by shares held.{% endif %}
-        {% if b.m.proposed_at %}Proposed {{ b.m.proposed_at|when }} · finalized {{ b.m.resolved_at|when }}.{% endif %}</p>
+      {% if b.moving_line %}
+        <p class="result">{{ b.ou.result }}</p>
+        <p class="muted small">Each moving-line bet settled against its own locked line (2× payout on win, refund on exact tie).
+          {% if b.m.proposed_at %}Proposed {{ b.m.proposed_at|when }} · finalized {{ b.m.resolved_at|when }}.{% endif %}</p>
+      {% else %}
+        {% for o in b.outcomes if o.id == b.m.resolved_outcome_id %}<p class="result">{{ o.label }}</p>{% endfor %}
+        <p class="muted small">Every “{% for o in b.outcomes if o.id == b.m.resolved_outcome_id %}{{ o.label }}{% endfor %}” share paid Ⓜ1.
+          {% if b.m.leftover_paid %}The Ⓜ{{ b.m.leftover_paid|money }} left in the pot was shared among the winners by shares held.{% endif %}
+          {% if b.m.proposed_at %}Proposed {{ b.m.proposed_at|when }} · finalized {{ b.m.resolved_at|when }}.{% endif %}</p>
+      {% endif %}
     </div>
     {% elif b.state == 'closed' %}
     <div class="card"><h2>Betting closed</h2><p class="muted">{% if b.stock and not b.m.stock_status %}The result is proposed automatically once {{ b.stock.ticker }}'s closing price is in.{% else %}An admin will propose a result once it's known.{% endif %} You'll then have {{ DISPUTE_HOURS }} hours to dispute it before winners are paid.</p></div>
     {% elif b.state in ('proposed', 'disputed') %}
     <div class="card" id="proposed-result">
       <h2>Proposed result</h2>
-      {% for o in b.outcomes if o.id == b.m.proposed_outcome_id %}<p class="result">{{ o.label }}</p>{% endfor %}
+      {% if b.moving_line %}
+        <p class="result">{{ b.ou.result }}</p>
+      {% else %}
+        {% for o in b.outcomes if o.id == b.m.proposed_outcome_id %}<p class="result">{{ o.label }}</p>{% endfor %}
+      {% endif %}
       <p class="muted small">Proposed {{ 'automatically from the closing price' if b.stock and not b.m.proposed_by else 'by ' ~ (proposer or 'an admin') }} {{ b.m.proposed_at|ago }}.
         {% if b.state == 'disputed' %}It's <b>paused</b> because someone disputed it. An admin will review.
         {% else %}Winners are paid {{ b.m.finalizes_at|when }} ({{ b.m.finalizes_at|until }}) unless someone disputes it.{% endif %}</p>
@@ -428,7 +579,11 @@
         <label class="field"><span>{{ 'Change the actual number' if b.state in ('proposed', 'disputed') else 'Actual number' }}{% if b.m.ou_unit %} <em class="muted">({{ b.m.ou_unit }})</em>{% endif %}</span>
           <input name="actual" inputmode="decimal" required placeholder="e.g. 87.3">
         </label>
+        {% if b.moving_line %}
+        <p class="muted small">Each bet settles against its own locked line. Exact matches push and refund the stake.</p>
+        {% else %}
         <p class="muted small">Over wins above {{ b.ou.text }}, Under below. Exactly {{ b.ou.text }} is a tie: cancel &amp; refund instead.</p>
+        {% endif %}
         {% else %}
         <label class="field"><span>{{ 'Change the proposed result' if b.state in ('proposed', 'disputed') else 'Winning outcome' }}</span>
           <select name="outcome_id" required>
@@ -599,7 +754,11 @@
 {% block bottom %}
 {% if b.state == 'open' %}
 <div class="bet-bar" id="bet-bar" hidden>
-  {% if b.binary %}
+  {% if b.moving_line %}
+    <span class="bet-bar-text"><b>{{ b.moving_line.text }}</b>current line · 50/50</span>
+    <button type="button" class="price-btn yes" data-pick="{{ b.outcomes[0].id }}">Over <b>50¢</b></button>
+    <button type="button" class="price-btn no" data-pick="{{ b.outcomes[1].id }}">Under <b>50¢</b></button>
+  {% elif b.binary %}
     <span class="bet-bar-text"><b>{{ b.outcomes[0].price|pct }}</b>chance of {{ b.outcomes[0].label if b.ou else 'Yes' }}</span>
     <button type="button" class="price-btn yes" data-pick="{{ b.outcomes[0].id }}">{{ 'Over' if b.ou else 'Yes' }} <b>{{ b.outcomes[0].price|cents_label }}</b></button>
     <button type="button" class="price-btn no" data-pick="{{ b.outcomes[1].id }}">{{ 'Under' if b.ou else 'No' }} <b>{{ b.outcomes[1].price|cents_label }}</b></button>
@@ -614,11 +773,13 @@
 
 {% block scripts %}
 <script nonce="{{ csp_nonce() }}">
-  drawChart(document.getElementById('chart'), {{ history|tojson }}, {{ b.outcomes|map(attribute='label')|list|tojson }},
+  drawChart(document.getElementById('chart'), {{ history|tojson }},
+            {{ (['Line'] if b.moving_line else b.outcomes|map(attribute='label')|list)|tojson }},
             {{ (b.m.resolved_at if b.state in ('resolved', 'cancelled') else none)|tojson }},
-            {{ (1 if b.binary and b.state not in ('resolved', 'cancelled') else b.outcomes|length)|tojson }},
+            {{ (1 if b.moving_line or (b.binary and b.state not in ('resolved', 'cancelled')) else b.outcomes|length)|tojson }},
             {{ SCHOOL_TZ|tojson }},
-            {{ (['var(--yes)', 'var(--no)'] if b.binary else none)|tojson }});
+            {{ (['var(--yes)', 'var(--no)'] if b.binary else none)|tojson }},
+            {{ ({'unit': b.moving_line.unit} if b.moving_line else none)|tojson }});
   setupTradeForm(document.getElementById('trade-form'));
   setupPickers();
   setupBetBar();

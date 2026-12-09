@@ -38,11 +38,17 @@ function tween(el, from, to, ms, format) {
 // Price-over-time chart: smoothed diagonal lines per outcome with dynamic Y-axis scaling and 1D / 1W / All range buttons.
 // `lines` limits how many outcomes are drawn (a live Yes/No market only needs its Yes line).
 // `colors` overrides the outcome palette (Yes/No markets use the Yes and No colours).
-function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
+// `lineMode` ({unit}) renders raw line values (1 decimal) instead of 0-100% probabilities.
+function drawChart(el, history, allLabels, endTime, lines, tz, colors, lineMode) {
   if (!el || !history.length) return;
   const labels = allLabels.slice(0, lines || allLabels.length);
   const color = i => (colors && colors[i]) || `var(--c${i})`;
-  const L = 38, R = 10, T = 12, B = 26;
+  const fmtLineVal = v => {
+    const num = (Math.round(v * 10) / 10).toFixed(1).replace(/\.0$/, '');
+    const u = (lineMode && lineMode.unit) || '';
+    return u ? (num + (/^[A-Za-z0-9]/.test(u) ? ' ' + u : u)) : num;
+  };
+  const L = lineMode ? 50 : 38, R = 10, T = 12, B = 26;
   let W = 640, H = 230;  // set from the element's width on each render so text stays 11px on phones
   const all = history.map(h => ({ t: parseTime(h.t), p: h.p }));
   const end = endTime ? parseTime(endTime) : wallNow(tz || 'America/New_York');
@@ -93,6 +99,23 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
     return a.p.map((v, i) => v + (b.p[i] - v) * f);
   };
   const computeYAxis = series => {
+    if (lineMode) {
+      let lo = Infinity, hi = -Infinity;
+      for (const pt of series) {
+        const v = pt.p[0];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      const spanV = hi - lo;
+      const pad = spanV < 0.4 ? 1.0 : spanV * 0.2;
+      const yMin = Math.floor((lo - pad) * 10) / 10;
+      const yMax = Math.ceil((hi + pad) * 10) / 10;
+      const ticks = [];
+      for (let k = 0; k <= 4; k++) {
+        ticks.push(Math.round((yMin + (yMax - yMin) * k / 4) * 10) / 10);
+      }
+      return { yMin, yMax, ticks };
+    }
     let maxP = 0;
     for (const pt of series) {
       for (let i = 0; i < labels.length; i++) {
@@ -100,12 +123,12 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
       }
     }
     const rawMax = Math.min(1, Math.max(0.1, maxP * 1.2));
-    if (rawMax >= 0.85) return { yMax: 1, ticks: [0, 0.25, 0.5, 0.75, 1] };
+    if (rawMax >= 0.85) return { yMin: 0, yMax: 1, ticks: [0, 0.25, 0.5, 0.75, 1] };
     const step = rawMax <= 0.20 ? 0.05 : rawMax <= 0.50 ? 0.10 : 0.20;
     const yMax = Math.min(1, Math.ceil(rawMax / step - 1e-9) * step);
     const ticks = [];
     for (let v = 0; v <= yMax + 1e-9; v += step) ticks.push(Math.min(1, Math.round(v * 100) / 100));
-    return { yMax, ticks };
+    return { yMin: 0, yMax, ticks };
   };
   const span = all[all.length - 1].t - all[0].t;
   const buttons = [...(el.parentElement.querySelectorAll('[data-range]') || [])];
@@ -128,14 +151,15 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
     const t0 = pts[0].t, t1 = Math.max(pts[pts.length - 1].t, t0 + 1);
     const bins = Math.min(48, Math.max(16, Math.round((W - L - R) / 14)));
     const series = bucketSeries(pts, t0, t1, bins);
-    const { yMax, ticks } = computeYAxis(series);
+    const { yMin, yMax, ticks } = computeYAxis(series);
     const x = t => L + (t - t0) / (t1 - t0) * (W - L - R);
-    const y = p => T + (1 - Math.min(yMax, Math.max(0, p)) / yMax) * (H - T - B);
+    const ySpan = Math.max(1e-9, yMax - yMin);
+    const y = p => T + (1 - (Math.min(yMax, Math.max(yMin, p)) - yMin) / ySpan) * (H - T - B);
 
-    const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Price history chart' });
+    const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': lineMode ? 'Line history chart' : 'Price history chart' });
     for (const g of ticks) {
       svg('line', { x1: L, x2: W - R, y1: y(g), y2: y(g), class: 'gridline' }, root);
-      svg('text', { x: L - 8, y: y(g) + 4, class: 'axis', 'text-anchor': 'end' }, root).textContent = `${Math.round(g * 100)}%`;
+      svg('text', { x: L - 8, y: y(g) + 4, class: 'axis', 'text-anchor': 'end' }, root).textContent = lineMode ? fmtLineVal(g) : `${Math.round(g * 100)}%`;
     }
     // Time axis: clock times when the chart spans under a day, dates otherwise; the last tick says "now" while live.
     const shortSpan = t1 - t0 < 86400000;
@@ -167,7 +191,7 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
         const grad = svg('linearGradient', { id, x1: 0, x2: 0, y1: 0, y2: 1 }, defs);
         svg('stop', { offset: '0%', style: `stop-color: ${color(i)}; stop-opacity: .22` }, grad);
         svg('stop', { offset: '100%', style: `stop-color: ${color(i)}; stop-opacity: 0` }, grad);
-        svg('path', { d: `${d}L${x(last.t).toFixed(1)},${y(0).toFixed(1)}L${x(series[0].t).toFixed(1)},${y(0).toFixed(1)}Z`, fill: `url(#${id})`, class: animate ? 'area' : '' }, root);
+        svg('path', { d: `${d}L${x(last.t).toFixed(1)},${y(yMin).toFixed(1)}L${x(series[0].t).toFixed(1)},${y(yMin).toFixed(1)}Z`, fill: `url(#${id})`, class: animate ? 'area' : '' }, root);
       }
       svg('path', { d, class: `line${animate ? ' draw' : ''}`, pathLength: 1, style: `stroke: ${color(i)}` }, root);
       if (!endTime) svg('circle', { cx: x(last.t), cy: y(last.p[i]), r: 4, class: 'end-pulse', style: `fill: ${color(i)}` }, root);
@@ -194,7 +218,7 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors) {
       dots.forEach((d, i) => { d.setAttribute('cx', vx); d.setAttribute('cy', y(p[i])); d.setAttribute('visibility', 'visible'); });
       tip.hidden = false;
       tip.innerHTML = `<div class="muted small">${new Date(t).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })}</div>` +
-        labels.map((name, i) => `<div><i style="background: ${color(i)}"></i>${escapeHtml(name)} <b>${(p[i] * 100).toFixed(1)}%</b></div>`).join('');
+        labels.map((name, i) => `<div><i style="background: ${color(i)}"></i>${escapeHtml(name)} <b>${lineMode ? escapeHtml(fmtLineVal(p[i])) : `${(p[i] * 100).toFixed(1)}%`}</b></div>`).join('');
       const left = vx / W * box.width;
       const flip = left + 16 + tip.offsetWidth > box.width;
       tip.style.left = `${Math.max(0, flip ? left - 16 - tip.offsetWidth : left + 16)}px`;
@@ -222,6 +246,20 @@ function setupTradeForm(form) {
   const orderTypeInput = form.querySelector('input[name=order_type]');
   const limitField = form.querySelector('#limit-pct-field');
   const limitInput = form.querySelector('#limit-pct');
+  const targetLineInput = form.querySelector('#target-line');
+  const worstLine = form.querySelector('#worst-line');
+  const mlSellPanel = form.querySelector('#ml-sell-panel');
+  const mlSellBet = form.querySelector('#ml-sell-bet');
+  const orderTypeRow = form.querySelector('.order-type-row');
+  const outcomePick = form.querySelector('.outcome-pick');
+  const valueField = form.querySelector('#value-field');
+  const isMovingLine = form.dataset.movingLine === '1';
+  const curLineVal = parseFloat(form.dataset.currentLine);
+  const lineUnit = form.dataset.lineUnit || '';
+  const fmtLine = v => {
+    const n = (Math.round(v * 10) / 10).toFixed(1).replace(/\.0$/, '');
+    return lineUnit ? (n + (/^[A-Za-z0-9]/.test(lineUnit) ? ' ' + lineUnit : lineUnit)) : n;
+  };
   const limitHint = form.querySelector('#limit-hint');
   const valueInput = form.querySelector('#value');
   const valueLabel = form.querySelector('#value-label');
@@ -276,6 +314,15 @@ function setupTradeForm(form) {
 
   function updateLimitHint() {
     if (!limitHint || !isLimit()) return;
+    if (isMovingLine && targetLineInput) {
+      const isOver = selected() === form.querySelectorAll('input[name=outcome_id]')[0];
+      const tl = parseFloat(targetLineInput.value);
+      const tTxt = Number.isFinite(tl) ? fmtLine(tl) : 'your target line';
+      limitHint.textContent = isOver
+        ? `Activates when the line is at or below ${tTxt} (now ${fmtLine(curLineVal)}).`
+        : `Activates when the line is at or above ${tTxt} (now ${fmtLine(curLineVal)}).`;
+      return;
+    }
     const curPct = Math.round(currentPrice() * 100);
     const pct = parseFloat(limitInput.value);
     const targetTxt = (pct >= 1 && pct <= 99) ? `${pct}%` : 'your target %';
@@ -288,10 +335,45 @@ function setupTradeForm(form) {
     clearTimeout(timer);
     if (ctrl) ctrl.abort();
     minOut.value = '';
+    if (worstLine) worstLine.value = '';
     preview.classList.remove('stale');
     quoted = null; clearShown();
     updateLimitHint();
     const v = parseFloat(valueInput.value);
+    if (isMovingLine && targetLineInput) {
+      const tl = parseFloat(targetLineInput.value);
+      if (!Number.isFinite(tl)) {
+        setPreview('<span class="muted">Enter a target line (1 decimal max).</span>', false);
+        return;
+      }
+      if (!(v > 0)) {
+        setPreview('<span class="muted">Enter an amount to spend.</span>', false);
+        return;
+      }
+      if (v < 1) {
+        setPreview('<span class="down">Minimum bet is Ⓜ1.</span>', false);
+        return;
+      }
+      const isOver = selected() === form.querySelectorAll('input[name=outcome_id]')[0];
+      const tlRounded = Math.round(tl * 10) / 10;
+      const immediate = isOver ? curLineVal <= tlRounded + 1e-9 : curLineVal >= tlRounded - 1e-9;
+      const sideTitle = isOver ? 'Over' : 'Under';
+      const cond = isOver ? '≤' : '≥';
+      const warn = v + entryFee > balance
+        ? `<div class="down"><span>Balance note</span><b>Current balance (${money(balance)}) is lower; will only fill what you can afford.</b></div>`
+        : '';
+      setPreview(
+        row('Order type', immediate ? 'Limit bet (fills now up to target line)' : 'Limit bet (open until triggered)') +
+        row('Trigger line', `${cond} ${escapeHtml(fmtLine(tlRounded))} (now ${escapeHtml(fmtLine(curLineVal))})`) +
+        row('Stake (50/50)', money(v)) +
+        row('Pays if right', money(v * 2), 'up') +
+        (entryFee ? row('Entry fee (on first fill)', money(entryFee)) : '') +
+        row('Spendable balance', 'Unchanged until triggered') +
+        warn,
+        true, `Limit ${sideTitle} ${cond} ${fmtLine(tlRounded)}`
+      );
+      return;
+    }
     const pct = parseFloat(limitInput.value);
     if (!(pct >= 1 && pct <= 99)) {
       setPreview('<span class="muted">Enter a target probability between 1% and 99%.</span>', false);
@@ -345,17 +427,64 @@ function setupTradeForm(form) {
     }
   }
 
+  function renderMovingLineSellPreview() {
+    clearTimeout(timer);
+    if (ctrl) ctrl.abort();
+    minOut.value = '';
+    if (worstLine) worstLine.value = '';
+    preview.classList.remove('stale');
+    quoted = null; clearShown();
+    if (!mlSellBet || !mlSellBet.options.length) {
+      setPreview('<span class="muted">You don\'t have any open bets in this market to sell.</span>', false, 'No open bets');
+      return;
+    }
+    const opt = mlSellBet.options[mlSellBet.selectedIndex];
+    const sideTitle = opt.dataset.side || '';
+    const lineText = opt.dataset.lineText || '';
+    const stake = parseFloat(opt.dataset.stake) || 0;
+    const gross = parseFloat(opt.dataset.gross) || 0;
+    const late = parseFloat(opt.dataset.late) || 0;
+    const net = parseFloat(opt.dataset.net) || 0;
+    const newLine = opt.dataset.newLine || '';
+    const pnl = net - stake;
+    setPreview(
+      `<div class="win"><span>You receive</span>${big('got', net, `<small class="${pnl >= 0 ? 'up' : 'down'}">${signed(pnl)} vs. stake</small>`)}</div>` +
+      row('Bet', `${escapeHtml(sideTitle)} ${escapeHtml(lineText)}`) +
+      row('Original stake', money(stake)) +
+      row('Cash-out value', money(gross)) +
+      (late ? row('Late fee', `−${money(late)}`, 'down') : row('Late fee', money(0))) +
+      row('Profit / loss', signed(pnl), pnl >= 0 ? 'up' : 'down') +
+      row('Line after cash-out', escapeHtml(newLine)) +
+      row('Balance after', money(balance + net)),
+      true, `Cash out for ${money(net)}`
+    );
+  }
+
   function refresh() {
     updateOptionPrices();
+    const mlSelling = isMovingLine && !isBuy();
+    if (mlSellPanel) mlSellPanel.hidden = !mlSelling;
+    if (orderTypeRow) orderTypeRow.hidden = mlSelling;
+    if (outcomePick) outcomePick.hidden = mlSelling;
+    if (valueField) valueField.hidden = mlSelling;
+    valueInput.required = !mlSelling;
     valueLabel.textContent = isBuy() ? 'Amount to spend' : `Shares to sell (you own ${fmt(held())})`;
     prefix.hidden = !isBuy();
     valueInput.placeholder = isBuy() ? '0' : '0 shares';
     quick.hidden = !isBuy();
     if (limitField) {
-      limitField.hidden = !isLimit();
-      limitInput.required = isLimit();
-      if (isLimit() && !limitInput.value) {
-        limitInput.value = Math.min(99, Math.max(1, Math.round(currentPrice() * 100)));
+      limitField.hidden = mlSelling || !isLimit();
+      if (limitInput) {
+        limitInput.required = !mlSelling && isLimit();
+        if (!mlSelling && isLimit() && !limitInput.value) {
+          limitInput.value = Math.min(99, Math.max(1, Math.round(currentPrice() * 100)));
+        }
+      }
+      if (targetLineInput) {
+        targetLineInput.required = !mlSelling && isLimit();
+        if (!mlSelling && isLimit() && !targetLineInput.value && Number.isFinite(curLineVal)) {
+          targetLineInput.value = curLineVal;
+        }
       }
     }
     submit.textContent = defaultButton();
@@ -363,7 +492,8 @@ function setupTradeForm(form) {
     const buyingNo = isBuy() && (isAgainst() || (form.querySelector('.outcome-pick.binary') && selected() === form.querySelectorAll('input[name=outcome_id]')[1]));
     submit.classList.toggle('btn-buy', isBuy() && !buyingNo);
     submit.classList.toggle('btn-sell', !isBuy() || !!buyingNo);
-    if (isLimit()) renderLimitPreview();
+    if (mlSelling) renderMovingLineSellPreview();
+    else if (isLimit()) renderLimitPreview();
     else requestQuote();
   }
 
@@ -428,6 +558,25 @@ function setupTradeForm(form) {
         preview.classList.remove('stale');
         if (!res.ok) { quoted = null; clearShown(); setPreview(`<span class="down">${escapeHtml(res.error || 'Can\'t quote that trade.')}</span>`, false); return; }
         quoted = { key };
+        if (res.moving_line) {
+          if (worstLine) worstLine.value = res.locked_line;
+          const fee = res.entry_fee || 0, late = res.late_fee || 0;
+          const total = res.coins + fee + late;
+          const sideTitle = res.side === 'over' ? 'Over' : 'Under';
+          setPreview(
+            `<div class="win"><span>To win (50/50)</span>${big('win', res.shares, `<small class="up">${signed(res.shares - total)} profit</small>`)}</div>` +
+            `<div class="total"><span>You pay</span>${big('total', total)}</div>` +
+            row('Your locked line', `<b>${sideTitle} ${escapeHtml(res.locked_text)}</b>`) +
+            row('Line after bet', escapeHtml(res.new_text)) +
+            row('Bet stake', money(res.coins)) +
+            (fee ? row(`Entry fee (first bet${res.creator ? `, to ${escapeHtml(res.creator)}` : ''})`, money(fee)) : '') +
+            lateRow(res, late) +
+            row('Exact tie (push)', `refunds ${money(res.coins)}`) +
+            row('Balance after', money(balance - total)),
+            true, `Bet ${money(total)} on ${sideTitle} ${res.locked_text}`
+          );
+          return;
+        }
         const metricOut = isBuy() ? (res.buy ? res.buy.shares : (res.unwind ? res.unwind.coins : res.shares)) : res.coins;
         minOut.value = floor6(metricOut * 0.98);  // refuse if the price moves >2% against you
         const newPct = `${(res.new_price * 100).toFixed(1)}%`;
@@ -541,6 +690,8 @@ function setupTradeForm(form) {
     refresh();
   }));
   if (limitInput) limitInput.addEventListener('input', renderLimitPreview);
+  if (targetLineInput) targetLineInput.addEventListener('input', renderLimitPreview);
+  if (mlSellBet) mlSellBet.addEventListener('change', renderMovingLineSellPreview);
   valueInput.addEventListener('input', requestQuote);
   maxBtn.addEventListener('click', () => {
     valueInput.value = isBuy() ? maxBuy() : floor6(held());
@@ -562,7 +713,7 @@ function setupPickers() {
     e.preventDefault();
     if (form) {
       const buy = form.querySelector('.seg [data-action=buy]');
-      if (form.querySelector('input[name=action]').value !== 'buy') buy.click();
+      if (buy && form.querySelector('input[name=action]').value !== 'buy') buy.click();
       if (btn.dataset.pickSide) {
         const sideBtn = form.querySelector(`[data-seg="side"] button[data-side="${btn.dataset.pickSide}"]`);
         if (sideBtn && form.querySelector('input[name=side]').value !== btn.dataset.pickSide) sideBtn.click();
@@ -586,7 +737,11 @@ function setupMarketForm(form) {
   const kindInputs = form.querySelectorAll('input[name=kind]');
   const multiOnly = form.querySelector('[data-multi-only]');
   const ouOnly = form.querySelectorAll('[data-ou-only]');
+  const fixedOuOnly = form.querySelectorAll('[data-fixed-ou-only]');
+  const mlOnly = form.querySelectorAll('[data-ml-only]');
   const ouInputs = form.querySelectorAll('input[name=ou_line], input[name=ou_unit]');
+  const mlInputs = form.querySelectorAll('input[name=line_step], input[name=line_min], input[name=line_max]');
+  const lineLabel = form.querySelector('[data-line-label]');
   const stockOnly = form.querySelector('[data-stock-only]');
   const stockInputs = form.querySelectorAll('input[name=stock_ticker], input[name=stock_date]');
   const outcomes = form.querySelector('textarea[name=outcomes]');
@@ -612,10 +767,15 @@ function setupMarketForm(form) {
 
   function render() {
     const k = kind();
-    const yesno = k === 'yesno', ou = k === 'overunder', multi = k === 'multi';
+    const yesno = k === 'yesno', ou = k === 'overunder', ml = k === 'movingline', multi = k === 'multi';
+    const hasLine = ou || ml;
     if (multiOnly) multiOnly.hidden = !multi;
-    ouOnly.forEach(e => { e.hidden = !ou; });
-    ouInputs.forEach(i => { i.disabled = !ou; });
+    ouOnly.forEach(e => { e.hidden = !hasLine; });
+    fixedOuOnly.forEach(e => { e.hidden = !ou; });
+    mlOnly.forEach(e => { e.hidden = !ml; });
+    ouInputs.forEach(i => { i.disabled = !hasLine; });
+    mlInputs.forEach(i => { i.disabled = !ml; });
+    if (lineLabel) lineLabel.textContent = ml ? 'Starting line (1 decimal max)' : 'Line';
     // Stocks over/unders take a ticker and resolve themselves from the closing price
     const stock = ou && field('category') === 'Stocks';
     if (stockOnly) stockOnly.hidden = !stock;
@@ -623,7 +783,7 @@ function setupMarketForm(form) {
     const tickerInput = form.querySelector('input[name=stock_ticker]');
     if (tickerInput) tickerInput.required = stock;
     const lineInput = form.querySelector('input[name=ou_line]');
-    if (lineInput) lineInput.required = ou;
+    if (lineInput) lineInput.required = hasLine;
     if (outcomes) {
       outcomes.disabled = !multi;
       outcomes.required = multi;
@@ -632,6 +792,7 @@ function setupMarketForm(form) {
     if (stakePick) {
       // the creator's opening bet can be on any of the market's outcomes
       const names = yesno ? ['Yes', 'No']
+        : ml ? ['Over', 'Under']
         : ou ? [`Over ${ouText()}`, `Under ${ouText()}`]
         : (outcomes ? outcomes.value.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 8) : []);
       const keep = stakePick.options.length ? stakePick.value : stakePick.dataset.selected;
@@ -641,7 +802,7 @@ function setupMarketForm(form) {
         stakePick.value = Number(keep) < names.length ? keep : 0;
       }
     }
-    const heading = { yesno: 'Resolves YES if…', overunder: 'What number is measured, and how', multi: 'How the winner is decided' }[k];
+    const heading = { yesno: 'Resolves YES if…', overunder: 'What number is measured, and how', movingline: 'What number is measured, and how', multi: 'How the winner is decided' }[k];
     if (rulesLabel) rulesLabel.textContent = heading;
     if (rules) rules.placeholder = rules.dataset[k + 'Placeholder'] || '';
     if (!preview) return;
@@ -651,7 +812,17 @@ function setupMarketForm(form) {
     const meta = el('div', 'card-meta');
     meta.append(el('span', 'tag', field('category') || 'Category'), el('span', 'closes', 'Preview'));
     card.append(meta, el('h3', '', field('question').trim() || 'Your question will show up here'));
-    if (yesno || ou) {
+    if (ml) {
+      const step = (field('line_step') || '1').replace(/\.0$/, '');
+      card.append(el('div', 'ou-line', `Moving Line · 50/50 · moves ±${step} per Ⓜ100`));
+      const row = el('div', 'chance-row');
+      const chance = el('div', 'chance');
+      chance.append(el('span', 'chance-pct', ouText()), document.createTextNode(' '), el('span', 'muted', 'starting line'));
+      const yn = el('div', 'yn');
+      yn.append(el('span', 'yn-yes', 'Over 50¢'), el('span', 'yn-no', 'Under 50¢'));
+      row.append(chance, yn);
+      card.append(row);
+    } else if (yesno || ou) {
       const row = el('div', 'chance-row');
       const chance = el('div', 'chance');
       chance.append(el('span', 'chance-pct', '50%'), document.createTextNode(' '), el('span', 'muted', 'chance'));

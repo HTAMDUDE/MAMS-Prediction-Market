@@ -22,7 +22,7 @@
   {% if active %}
   <div class="table-scroll">
   <table class="table stack-mobile">
-    <thead><tr><th>Market</th><th>Outcome</th><th class="num">Shares</th><th class="num">Spent</th><th class="num" title="What these shares would sell for right now">Sell value</th><th class="num">Gain</th></tr></thead>
+    <thead><tr><th>Market</th><th>Outcome</th><th class="num">Shares</th><th class="num">Spent</th><th class="num" title="What these shares would sell for right now">Sell value</th><th class="num">Gain</th><th></th></tr></thead>
     <tbody>
     {% for i in active %}
       {% set gain = i.value - i.r.cost %}
@@ -34,6 +34,19 @@
         <td class="num" data-label="Spent">Ⓜ{{ i.r.cost|money }}</td>
         <td class="num" data-label="Sell value">Ⓜ{{ i.value|money }}</td>
         <td data-label="Gain" class="num {{ 'up' if gain >= 0 else 'down' }}">{{ gain|signed_money }}</td>
+        <td class="num">
+          {% if i.b.state == 'open' %}
+          <form method="post" action="{{ url_for('cashout_position_route', mid=i.r.market_id) }}"
+                data-confirm="Sell all {{ i.r.shares|money }} shares of “{{ i.display_label }}” for ~Ⓜ{{ i.value|money }}?"
+                data-confirm-title="Cash out position?" data-confirm-label="Cash out">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="outcome_id" value="{{ i.r.outcome_id }}">
+            <input type="hidden" name="side" value="{{ i.side }}">
+            <input type="hidden" name="next" value="{{ url_for('portfolio') }}">
+            <button class="btn btn-small btn-ghost">Cash out</button>
+          </form>
+          {% endif %}
+        </td>
       </tr>
     {% endfor %}
     </tbody>
@@ -48,6 +61,44 @@
   </div>
   {% endif %}
 </div>
+
+{% if active_line_bets %}
+<div class="card" id="line-bets">
+  <h2>Open moving-line bets <span class="muted small">{{ active_line_bets|length }}</span></h2>
+  <p class="muted small">Cashing out early never pays more than your stake. Lines are shown to 1 decimal place, but bets use the exact line.</p>
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Market</th><th>Your line</th><th class="num">Current line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">Cash-out now</th><th></th></tr></thead>
+    <tbody>
+    {% for lb in active_line_bets %}
+      <tr>
+        <td data-label="Market"><a href="{{ url_for('market', mid=lb.market_id) }}">{{ lb.question }}</a>
+          {% if lb.b.state != 'open' %}<span class="status status-closed">{{ lb.b.state }}</span>{% endif %}</td>
+        <td data-label="Your line"><strong>{{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }}</strong></td>
+        <td class="num" data-label="Current line">{{ lb.b.moving_line.text }}</td>
+        <td class="num" data-label="Stake">Ⓜ{{ lb.stake|money }}</td>
+        <td class="num" data-label="Pays if right">Ⓜ{{ lb.max_payout|money }}</td>
+        <td class="num {% if lb.cashout %}{{ 'up' if lb.cashout.gross >= lb.stake else 'down' }}{% endif %}" data-label="Cash-out now">
+          {% if lb.cashout %}Ⓜ{{ lb.cashout.gross|money }}{% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td class="num">
+          {% if lb.cashout %}
+          <form method="post" action="{{ url_for('cashout_line_bet_route', bid=lb.id) }}"
+                data-confirm="Cash out {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} for Ⓜ{{ lb.cashout.gross|money }}?"
+                data-confirm-title="Cash out bet?" data-confirm-label="Cash out">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="next" value="{{ url_for('portfolio') }}#line-bets">
+            <button class="btn btn-small btn-ghost">Cash out</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endif %}
 
 <div class="card" id="limit-orders">
   <div class="card-head">
@@ -72,8 +123,13 @@
           {% if lo.state != 'open' %}<span class="status status-closed">{{ lo.state }}</span>{% endif %}</td>
         <td data-label="Side"><span class="kind kind-{{ lo.action }}">{{ 'Buy' if lo.action == 'buy' else 'Sell' }}</span></td>
         <td data-label="Outcome">{{ lo.label }}</td>
-        <td class="num" data-label="Target">{{ '≤' if lo.action == 'buy' else '≥' }} {{ (lo.limit_price * 100)|round(1) }}%</td>
-        <td class="num" data-label="Current">{{ lo.current_price|pct }}</td>
+        <td class="num" data-label="Target">
+          {% if lo.target_line_text %}{{ '≤' if lo.label == 'Over' else '≥' }} {{ lo.target_line_text }}
+          {% else %}{{ '≤' if lo.action == 'buy' else '≥' }} {{ (lo.limit_price * 100)|round(1) }}%{% endif %}
+        </td>
+        <td class="num" data-label="Current">
+          {% if lo.moving_line %}{{ lo.moving_line.text }}{% else %}{{ lo.current_price|pct }}{% endif %}
+        </td>
         <td class="num" data-label="Remaining">
           {% if lo.action == 'buy' %}Ⓜ{{ lo.remaining|money }}{% if lo.remaining < lo.amount %} <span class="muted small">/ Ⓜ{{ lo.amount|money }}</span>{% endif %}
           {% else %}{{ lo.remaining|money }} sh{% if lo.remaining < lo.amount %} <span class="muted small">/ {{ lo.amount|money }}</span>{% endif %}{% endif %}
@@ -112,6 +168,33 @@
           {% if i.b.state == 'cancelled' %}<span class="muted">{% if i.refund > 0 %}Refunded Ⓜ{{ i.refund|money }}{% else %}Cancelled{% endif %}</span>
           {% elif i.won %}<span class="up">Won Ⓜ{{ i.value|money }}</span>
             {% if i.bonus %}<div class="muted small">incl. Ⓜ{{ i.bonus|money }} pot bonus</div>{% endif %}
+          {% else %}<span class="down">Lost</span>{% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endif %}
+
+{% if settled_line_bets %}
+<div class="card">
+  <h2>Settled moving-line bets</h2>
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Market</th><th>Your line</th><th class="num">Stake</th><th class="num">Result</th></tr></thead>
+    <tbody>
+    {% for lb in settled_line_bets %}
+      <tr>
+        <td data-label="Market"><a href="{{ url_for('market', mid=lb.market_id) }}">{{ lb.question }}</a></td>
+        <td data-label="Your line">{{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }}</td>
+        <td class="num" data-label="Stake">Ⓜ{{ lb.stake|money }}</td>
+        <td class="num" data-label="Result">
+          {% if lb.status == 'won' %}<span class="up">Won Ⓜ{{ lb.payout|money }}</span>
+          {% elif lb.status == 'pushed' %}<span class="muted">Push · refunded Ⓜ{{ lb.payout|money }}</span>
+          {% elif lb.status == 'cashed_out' %}<span class="{{ 'up' if lb.payout >= lb.stake else 'down' }}">Cashed out Ⓜ{{ lb.payout|money }}</span>
+          {% elif lb.status == 'refunded' %}<span class="muted">Refunded Ⓜ{{ lb.payout|money }}</span>
           {% else %}<span class="down">Lost</span>{% endif %}
         </td>
       </tr>

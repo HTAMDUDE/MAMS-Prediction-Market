@@ -412,4 +412,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_lottery_ticket_unique ON lottery_tickets(d
 CREATE INDEX IF NOT EXISTS idx_lottery_tickets_draw ON lottery_tickets(draw_id, status);
 CREATE INDEX IF NOT EXISTS idx_lottery_tickets_user ON lottery_tickets(user_id, draw_id);
 
+-- Locked-line 50/50 bets on Moving-Line markets (contract price stays 50c; the line moves with bets).
+CREATE TABLE IF NOT EXISTS line_bets (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    market_id   INTEGER NOT NULL REFERENCES markets(id),
+    side        TEXT NOT NULL,                     -- over | under
+    stake       REAL NOT NULL,                     -- coins wagered (pays 2x stake if right)
+    locked_line REAL NOT NULL,                     -- exact line locked for this ticket (rounded only when shown)
+    status      TEXT NOT NULL DEFAULT 'open',      -- open | cashed_out | won | lost | push | refunded
+    payout      REAL NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    closed_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_line_bets_market ON line_bets(market_id, status);
+CREATE INDEX IF NOT EXISTS idx_line_bets_user ON line_bets(user_id, status);
+
+
 

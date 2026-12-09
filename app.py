@@ -88,6 +88,10 @@ LATE_FEE_TIERS = [  # (less than this much time left, T), checked in order
 
 
 CATEGORIES = ["Academics", "Competitions", "Sports", "Events", "Campus Life", "Weather", "Stocks", "Other"]
+# Moving-Line Over/Under markets: contract price stays 50/50 (2x payout), and bets move the line itself.
+# The exact line is stored and used for all the maths; it is only rounded to 1 decimal place when shown.
+LINE_STEP_PRESETS = (0.2, 0.5, 1.0, 2.0, 5.0, 10.0)
+DEFAULT_LINE_STEP = 1.0
 # Over/Under markets in Stocks with a ticker resolve themselves from the closing price (see "stock over/unders").
 # MAMS_STOCK_AUTO=0 turns the automatic price checks off.
 STOCK_AUTO = os.environ.get("MAMS_STOCK_AUTO", "1") != "0"
@@ -348,17 +352,20 @@ NEW_COLUMNS = {
                 # Stocks over/unders: the ticker and the date whose close settles it; stock_status is '' while
                 # the checker is watching, else push | error | manual (handed to the admins); stock_note says why.
                 ("stock_ticker", "TEXT"), ("stock_date", "TEXT"),
-                ("stock_status", "TEXT NOT NULL DEFAULT ''"), ("stock_note", "TEXT NOT NULL DEFAULT ''")],
+                ("stock_status", "TEXT NOT NULL DEFAULT ''"), ("stock_note", "TEXT NOT NULL DEFAULT ''"),
+                # Moving-Line Over/Under markets: line_step non-NULL enables 50/50 fixed-price moving line.
+                ("line_step", "REAL"), ("line_min", "REAL"), ("line_max", "REAL")],
     "proposals": [("rules_source", "TEXT NOT NULL DEFAULT ''"), ("rules_otherwise", "TEXT NOT NULL DEFAULT ''"),
                   ("ou_line", "REAL"), ("ou_unit", "TEXT NOT NULL DEFAULT ''"),
                   ("fee", "REAL NOT NULL DEFAULT 0"),  # creation fee paid, refunded on withdrawal
                   # the proposer's opening bet, held until approval (refunded if rejected or withdrawn)
                   ("stake", "REAL NOT NULL DEFAULT 0"), ("stake_pick", "INTEGER"),
                   ("stake_label", "TEXT NOT NULL DEFAULT ''"),
-                  ("stock_ticker", "TEXT"), ("stock_date", "TEXT")],
+                  ("stock_ticker", "TEXT"), ("stock_date", "TEXT"),
+                  ("line_step", "REAL"), ("line_min", "REAL"), ("line_max", "REAL")],
     # via: 'loan' marks shares handed from a borrower to their lender to pay off an overdue loan
     "trades": [("via", "TEXT"), ("side", "TEXT NOT NULL DEFAULT 'for'")],
-    "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'")],
+    "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'"), ("target_line", "REAL")],
     "lottery_draws": [("market_id", "INTEGER REFERENCES markets(id)")],
     # min_score: an offer only borrowers with at least this credit score may take
     "loans": [("min_score", "INTEGER"),
@@ -826,6 +833,134 @@ def parse_ou(f):
     return line, f.get("ou_unit", "").strip()[:15], None
 
 
+# ---------------------------------------------------------------- moving-line markets
+
+def is_moving_line(m):
+    """True if market `m` is a 50/50 Moving-Line Over/Under market."""
+    return m is not None and "line_step" in m.keys() and m["line_step"] is not None
+
+
+def round_tenth(x):
+    return round(float(x) + 0.0, 1)
+
+
+def exact_line(x):
+    """Clears float noise only. Stakes are whole cents and steps have 2 decimals, so no real movement is lost.
+    Never round stored lines further: bets too small to move a rounded line could be split up for free profit."""
+    return round(float(x) + 0.0, 8)
+
+
+def line_text(line, unit, actual=None):
+    """A moving line as shown to people: 1 decimal place. Once the result is known, a line that would look tied
+    with it but isn't is shown in full, so a win or loss never looks like a push."""
+    shown = round_tenth(line)
+    if actual is not None and shown == round_tenth(actual) and abs(line - actual) >= 1e-9:
+        return f"{line:,.8f}".rstrip("0").rstrip(".") + ou_text(0, unit)[1:]
+    return ou_text(shown, unit)
+
+
+def clamp_line(x, lo=None, hi=None):
+    v = float(x)
+    if lo is not None:
+        v = max(float(lo), v)
+    if hi is not None:
+        v = min(float(hi), v)
+    return exact_line(v)
+
+
+def parse_moving_line_fields(f):
+    """Read starting line (1 decimal), unit, preset step, and optional min/max bounds. Returns (dict, error)."""
+    line, unit, err = parse_ou(f)
+    if err:
+        return None, err
+    line = round_tenth(line)
+    raw_step = str(f.get("line_step", DEFAULT_LINE_STEP)).replace(",", "").strip()
+    try:
+        step = float(raw_step) if raw_step != "" else DEFAULT_LINE_STEP
+        if not math.isfinite(step) or step < 0.01 or step > 1000.0:
+            raise ValueError
+        step = round(step, 2)
+    except (TypeError, ValueError):
+        return None, "Line move per Ⓜ100 must be a number between 0.01 and 1,000."
+    lo = hi = None
+    raw_min = str(f.get("line_min", "")).replace(",", "").strip()
+    raw_max = str(f.get("line_max", "")).replace(",", "").strip()
+    try:
+        if raw_min != "":
+            lo = round_tenth(float(raw_min))
+            if not math.isfinite(lo) or abs(lo) >= 1e9:
+                raise ValueError
+        if raw_max != "":
+            hi = round_tenth(float(raw_max))
+            if not math.isfinite(hi) or abs(hi) >= 1e9:
+                raise ValueError
+    except ValueError:
+        return None, "Min and max line bounds must be valid numbers."
+    if lo is not None and hi is not None and lo >= hi:
+        return None, "Minimum line must be less than maximum line."
+    if lo is not None and line < lo:
+        return None, f"Starting line ({fmt_number(line)}) can't be below the minimum ({fmt_number(lo)})."
+    if hi is not None and line > hi:
+        return None, f"Starting line ({fmt_number(line)}) can't be above the maximum ({fmt_number(hi)})."
+    return {"ou_line": line, "ou_unit": unit, "line_step": step, "line_min": lo, "line_max": hi}, None
+
+
+def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
+    """Price a 50/50 Moving-Line bet (side: 'over' | 'under'). Locked line is the exact midpoint of the
+    move, so splitting a bet into small pieces gives no better line than placing it at once."""
+    if side not in ("over", "under"):
+        raise TradeError("Pick Over or Under.")
+    if not math.isfinite(stake) or stake > MAX_TRADE_VALUE:
+        raise TradeError(f"Enter an amount up to {MAX_TRADE_VALUE:,.0f}.")
+    stake = cents(stake)
+    if stake < MIN_BET - EPS:
+        raise TradeError(f"Minimum bet is Ⓜ{MIN_BET:.0f}.")
+    cur = exact_line(m["ou_line"])
+    step = float(m["line_step"])
+    lo, hi = m["line_min"], m["line_max"]
+    delta = step * (stake / 100.0)
+    new_line = clamp_line(cur + delta if side == "over" else cur - delta, lo, hi)
+    locked = clamp_line((cur + new_line) / 2.0, lo, hi)
+    shares = cents(stake * 2.0)
+    late = late_fee(shares, 0.5, late_multiplier(m), buy=True)
+    if balance is not None and stake + fee + late > balance + EPS:
+        extras = [f"Ⓜ{stake:,.2f} bet"]
+        if fee:
+            extras.append(f"Ⓜ{fee:,.0f} entry fee")
+        if late:
+            extras.append(f"Ⓜ{late:,.2f} late trading fee")
+        if len(extras) > 1:
+            raise TradeError(f"You need Ⓜ{stake + fee + late:,.2f} ({' + '.join(extras)}) but have Ⓜ{balance:,.2f}.")
+        raise TradeError(f"You don't have enough for that bet. Your balance is Ⓜ{balance:,.2f}.")
+    return {
+        "side": side, "stake": stake, "shares": shares, "current_line": cur,
+        "locked_line": locked, "new_line": new_line, "late": late, "fee": fee,
+    }
+
+
+def quote_moving_line_cashout(m, bet, move_line=True):
+    """Formula-based early cash-out value for an open Moving-Line bet.
+    Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint.
+    Never pays more than the stake: anyone can push the line with a second bet (or a second account), so paying a
+    profit here would let them make risk-free coins. Profit only comes from winning when the market resolves."""
+    cur = exact_line(m["ou_line"])
+    step = float(m["line_step"])
+    lo, hi = m["line_min"], m["line_max"]
+    stake = float(bet["stake"])
+    locked = float(bet["locked_line"])
+    side = bet["side"]
+    delta = step * (stake / 100.0) if move_line else 0.0
+    new_line = clamp_line(cur - delta if side == "over" else cur + delta, lo, hi)
+    mid = (cur + new_line) / 2.0
+    diff = (mid - locked) if side == "over" else (locked - mid)
+    sigma = max(0.5, 5.0 * step)
+    z = max(-30.0, min(30.0, diff / sigma))
+    p_win = 1.0 / (1.0 + math.exp(-z))
+    gross = min(cents(stake), floor_cents(2.0 * stake * p_win))
+    late = min(late_fee(2.0 * stake, p_win, late_multiplier(m), buy=False), gross) if (move_line and gross >= 0.01) else 0.0
+    return {"gross": gross, "late": late, "net": cents(gross - late), "p_win": p_win, "new_line": new_line}
+
+
 # ---------------------------------------------------------------- stock over/unders
 # Over/Under markets in the Stocks category with a ticker settle themselves: once betting has closed and the price
 # date's official close is in, the result is proposed automatically (Over if the close is above the line) and then
@@ -1124,7 +1259,10 @@ def get_outcomes(db, market_id):
 
 
 def _build_bundle(m, outs, stats, has_dispute):
-    if m["status"] == "resolved":
+    ml = is_moving_line(m)
+    if ml:
+        ps = [0.5, 0.5]
+    elif m["status"] == "resolved":
         ps = [1.0 if o["id"] == m["resolved_outcome_id"] else 0.0 for o in outs]
     else:
         ps = lmsr.prices([o["shares"] for o in outs], m["b"])
@@ -1136,9 +1274,18 @@ def _build_bundle(m, outs, stats, has_dispute):
         "state": state,
         # "binary" = shown as a single chance % (Yes/No, and Over/Under where Over is outcome 0)
         "binary": is_binary([o["label"] for o in outs]) or m["ou_line"] is not None,
-        "ou": ({"text": ou_text(m["ou_line"], m["ou_unit"]),
+        "ou": ({"text": (line_text if ml else ou_text)(m["ou_line"], m["ou_unit"]),
                 "result": None if m["ou_result"] is None else ou_text(m["ou_result"], m["ou_unit"])}
                if m["ou_line"] is not None else None),
+        "moving_line": ({
+            "line": round_tenth(m["ou_line"]),  # for display
+            "exact": exact_line(m["ou_line"]),
+            "text": line_text(m["ou_line"], m["ou_unit"]),
+            "unit": m["ou_unit"] or "",
+            "step": float(m["line_step"]),
+            "min": m["line_min"],
+            "max": m["line_max"],
+        } if ml else None),
         # set when the market resolves itself from a stock's closing price
         "stock": ({"ticker": m["stock_ticker"], "date": m["stock_date"],
                    "rule": stock_rule_text(m["stock_ticker"], m["stock_date"], m["ou_line"], m["ou_unit"])}
@@ -1242,6 +1389,11 @@ def spark_points(trend, i=0, w=120, h=32):
 
 
 def snapshot_prices(db, market_id, b):
+    m = db.execute("SELECT ou_line, line_step FROM markets WHERE id = ?", (market_id,)).fetchone()
+    if is_moving_line(m):
+        db.execute("INSERT INTO price_history (market_id, prices, created_at) VALUES (?, ?, ?)",
+                   (market_id, json.dumps([exact_line(m["ou_line"])]), now_str()))
+        return
     outs = get_outcomes(db, market_id)
     ps = lmsr.prices([o["shares"] for o in outs], b)
     db.execute("INSERT INTO price_history (market_id, prices, created_at) VALUES (?, ?, ?)",
@@ -1251,35 +1403,48 @@ def snapshot_prices(db, market_id, b):
 def open_book_values(db):
     """{user_id: {market_id: cash-out value}} for every unresolved market. Each value is what the user's
     whole holding in that market would sell for right now, so buying can't inflate it."""
-    open_rows = db.execute("SELECT id, b FROM markets WHERE status = 'open'").fetchall()
+    open_rows = db.execute(
+        "SELECT id, b, ou_line, line_step, line_min, line_max, closes_at FROM markets WHERE status = 'open'"
+    ).fetchall()
     if not open_rows:
         return {}
-    outs_by_mid = {m["id"]: [] for m in open_rows}
-    mids = list(outs_by_mid.keys())
-    ph = ",".join("?" * len(mids))
-    for o in db.execute(f"SELECT id, market_id, shares FROM outcomes WHERE market_id IN ({ph}) ORDER BY market_id, position", mids):
-        outs_by_mid[o["market_id"]].append(o)
-    markets = {}
-    for m in open_rows:
-        outs = outs_by_mid[m["id"]]
-        markets[m["id"]] = (m["b"], [o["shares"] for o in outs], {o["id"]: i for i, o in enumerate(outs)})
-    holdings = {}  # (user_id, market_id) -> effective share vector (for_j + sum_{k!=j} against_k)
-    for p in db.execute("SELECT p.user_id, p.outcome_id, p.side, p.shares, o.market_id FROM positions p "
-                        "JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0"):
-        if p["market_id"] in markets:
-            b, q, index = markets[p["market_id"]]
-            vec = holdings.setdefault((p["user_id"], p["market_id"]), [0.0] * len(q))
-            pos_idx = index[p["outcome_id"]]
-            if p["side"] == "against":
-                for k in range(len(q)):
-                    if k != pos_idx:
-                        vec[k] += p["shares"]
-            else:
-                vec[pos_idx] += p["shares"]
+    ml_markets = {m["id"]: m for m in open_rows if is_moving_line(m)}
+    lmsr_rows = [m for m in open_rows if not is_moving_line(m)]
     result = {}
-    for (uid, mid), h in holdings.items():
-        b, q, _ = markets[mid]
-        result.setdefault(uid, {})[mid] = lmsr.liquidation_value(q, b, h)
+    if lmsr_rows:
+        outs_by_mid = {m["id"]: [] for m in lmsr_rows}
+        mids = list(outs_by_mid.keys())
+        ph = ",".join("?" * len(mids))
+        for o in db.execute(f"SELECT id, market_id, shares FROM outcomes WHERE market_id IN ({ph}) ORDER BY market_id, position", mids):
+            outs_by_mid[o["market_id"]].append(o)
+        markets = {}
+        for m in lmsr_rows:
+            outs = outs_by_mid[m["id"]]
+            markets[m["id"]] = (m["b"], [o["shares"] for o in outs], {o["id"]: i for i, o in enumerate(outs)})
+        holdings = {}  # (user_id, market_id) -> effective share vector (for_j + sum_{k!=j} against_k)
+        for p in db.execute("SELECT p.user_id, p.outcome_id, p.side, p.shares, o.market_id FROM positions p "
+                            "JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0"):
+            if p["market_id"] in markets:
+                b, q, index = markets[p["market_id"]]
+                vec = holdings.setdefault((p["user_id"], p["market_id"]), [0.0] * len(q))
+                pos_idx = index[p["outcome_id"]]
+                if p["side"] == "against":
+                    for k in range(len(q)):
+                        if k != pos_idx:
+                            vec[k] += p["shares"]
+                else:
+                    vec[pos_idx] += p["shares"]
+        for (uid, mid), h in holdings.items():
+            b, q, _ = markets[mid]
+            result.setdefault(uid, {})[mid] = lmsr.liquidation_value(q, b, h)
+    if ml_markets:
+        mids = list(ml_markets.keys())
+        ph = ",".join("?" * len(mids))
+        for bet in db.execute(f"SELECT user_id, market_id, side, stake, locked_line FROM line_bets "
+                              f"WHERE status = 'open' AND market_id IN ({ph})", mids):
+            val = quote_moving_line_cashout(ml_markets[bet["market_id"]], bet, move_line=False)["gross"]
+            per = result.setdefault(bet["user_id"], {})
+            per[bet["market_id"]] = cents(per.get(bet["market_id"], 0.0) + val)
     return result
 
 
@@ -1296,7 +1461,8 @@ def net_worths(db):
         "(SELECT COUNT(*) FROM users), (SELECT ROUND(SUM(balance), 2) FROM users), "
         "(SELECT COUNT(*) FROM loans), (SELECT ROUND(SUM(owed + principal), 2) FROM loans "
         "WHERE status IN ('offered', 'active')), (SELECT COUNT(*) FROM markets WHERE status = 'open'), "
-        "(SELECT COUNT(*) FROM lottery_tickets WHERE status = 'open')").fetchone())
+        "(SELECT COUNT(*) FROM lottery_tickets WHERE status = 'open'), "
+        "(SELECT COUNT(*) FROM line_bets WHERE status = 'open')").fetchone())
     with _net_worth_lock:
         hit = _net_worth_cache.get("v")
         if hit and hit[0] == version and time.time() - hit[1] < NET_WORTH_TTL:
@@ -1482,17 +1648,34 @@ def refund_user_in_market(db, user_id, market_id, reason="Refund"):
     net = db.execute("SELECT COALESCE(SUM(amount), 0) FROM trades WHERE user_id = ? AND market_id = ?",
                      (user_id, market_id)).fetchone()[0]
     outs = get_outcomes(db, market_id)
-    out_ids = [o["id"] for o in outs]
-    for p in db.execute("SELECT p.outcome_id, p.side, p.shares FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
-                        "WHERE p.user_id = ? AND o.market_id = ?", (user_id, market_id)).fetchall():
-        if p["side"] == "against":
-            for oid in out_ids:
-                if oid != p["outcome_id"]:
-                    db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], oid))
-        else:
-            db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], p["outcome_id"]))
-    db.execute("DELETE FROM positions WHERE user_id = ? AND outcome_id IN "
-               "(SELECT id FROM outcomes WHERE market_id = ?)", (user_id, market_id))
+    if is_moving_line(m):
+        # Reverse line movement from this user's open line bets and remove them.
+        open_bets = db.execute(
+            "SELECT side, stake FROM line_bets WHERE user_id = ? AND market_id = ? AND status = 'open'",
+            (user_id, market_id),
+        ).fetchall()
+        cur_line = exact_line(m["ou_line"])
+        step = float(m["line_step"])
+        for b_row in open_bets:
+            delta = step * (float(b_row["stake"]) / 100.0)
+            cur_line = clamp_line(cur_line - delta if b_row["side"] == "over" else cur_line + delta,
+                                  m["line_min"], m["line_max"])
+        db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (cur_line, market_id))
+        db.execute("DELETE FROM line_bets WHERE user_id = ? AND market_id = ?", (user_id, market_id))
+        db.execute("UPDATE limit_orders SET status = 'cancelled', updated_at = ? "
+                   "WHERE user_id = ? AND market_id = ? AND status = 'open'", (now_str(), user_id, market_id))
+    else:
+        out_ids = [o["id"] for o in outs]
+        for p in db.execute("SELECT p.outcome_id, p.side, p.shares FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
+                            "WHERE p.user_id = ? AND o.market_id = ?", (user_id, market_id)).fetchall():
+            if p["side"] == "against":
+                for oid in out_ids:
+                    if oid != p["outcome_id"]:
+                        db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], oid))
+            else:
+                db.execute("UPDATE outcomes SET shares = ROUND(shares - ?, 2) WHERE id = ?", (p["shares"], p["outcome_id"]))
+        db.execute("DELETE FROM positions WHERE user_id = ? AND outcome_id IN "
+                   "(SELECT id FROM outcomes WHERE market_id = ?)", (user_id, market_id))
     db.execute("DELETE FROM trades WHERE user_id = ? AND market_id = ?", (user_id, market_id))
     refund = cents(max(net, 0.0))  # if they already sold at a profit, there's nothing to give back
     if refund > 0:
@@ -2440,6 +2623,315 @@ def cancel_all_limit_orders(db, user_id):
     return cur.rowcount
 
 
+def _apply_line_bet(db, m, outs, user, side, stake, via=""):
+    """Execute one 50/50 Moving-Line bet inside an open DB transaction. Returns dict with bet_id and quote fields."""
+    uid = user["id"]
+    market_id = m["id"]
+    fee = entry_fee_due(db, m, uid)
+    q = quote_moving_line_bet(m, side, stake, balance=user["balance"], fee=fee)
+    if fee:
+        pay_entry_fee(db, m, uid, user["username"], fee)
+    now = now_str()
+    t = late_multiplier(m)
+    line_txt = line_text(q["locked_line"], m["ou_unit"])
+    side_title = "Over" if side == "over" else "Under"
+    outcome_id = outs[0]["id"] if side == "over" else outs[1]["id"]
+    db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (q["stake"], uid))
+    prefix = "Limit bet" if via == "limit" else "Bet"
+    log_activity(db, uid, "buy", -q["stake"], m,
+                 f"{prefix}: Ⓜ{q['stake']:,.2f} on {side_title} {line_txt} (50/50, pays Ⓜ{q['shares']:,.2f})")
+    if q["late"]:
+        payee = m["created_by"] if m["created_by"] not in (None, uid) else None
+        payee_name = creator_name(db, m) if payee else None
+        db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (q["late"], uid))
+        log_activity(db, uid, "fee", -q["late"], m,
+                     f"Late trading fee (×{fmt_number(t)}, {q['shares']:,.2f} shares at 50¢)"
+                     + (f", paid to {payee_name}" if payee else ""))
+        if payee:
+            db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (q["late"], payee))
+            log_activity(db, payee, "earning", q["late"], m, f"Late trading fee from {user['username']}")
+        else:
+            add_to_lottery_pot(db, q["late"], "fee")
+    db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (q["new_line"], market_id))
+    cur = db.execute(
+        "INSERT INTO line_bets (user_id, market_id, side, stake, locked_line, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 'open', ?)",
+        (uid, market_id, side, q["stake"], q["locked_line"], now),
+    )
+    db.execute(
+        "INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
+        "VALUES (?, ?, ?, 'for', ?, ?, ?, ?)",
+        (uid, market_id, outcome_id, q["shares"], q["stake"], now, via or "line"),
+    )
+    return {**q, "bet_id": cur.lastrowid}
+
+
+def execute_line_bet(db, user_id, market_id, side, stake, worst_line=None):
+    """Place a 50/50 Moving-Line Over/Under bet, move the line, and process triggered line limit orders."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        m = db.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+        if m is None:
+            raise TradeError("Market not found.")
+        if not is_moving_line(m):
+            raise TradeError("This market is not a moving-line market.")
+        if market_state(m) != "open":
+            raise TradeError("This market is no longer accepting bets.")
+        block = trade_block_reason(db, user_id, market_id) or overdue_block(db, user_id)
+        if block:
+            raise TradeError(block)
+        outs = get_outcomes(db, market_id)
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        fee = entry_fee_due(db, m, user_id)
+        preview = quote_moving_line_bet(m, side, stake, balance=user["balance"], fee=fee)
+        if worst_line is not None:
+            if side == "over" and preview["locked_line"] > worst_line + 1e-9:
+                raise TradeError(
+                    f"The line moved while you were looking — this bet would now lock at "
+                    f"{line_text(preview['locked_line'], m['ou_unit'])}. Reload and try again.")
+            if side == "under" and preview["locked_line"] < worst_line - 1e-9:
+                raise TradeError(
+                    f"The line moved while you were looking — this bet would now lock at "
+                    f"{line_text(preview['locked_line'], m['ou_unit'])}. Reload and try again.")
+        res = _apply_line_bet(db, m, outs, user, side, stake)
+        snapshot_prices(db, market_id, m["b"])
+        process_line_limit_orders(db, market_id)
+        db.execute("COMMIT")
+        bonus_note = ""
+        if black_friday_active():
+            paid = award_black_friday(db, user_id)
+            if paid:
+                bonus_note = f" Black Friday bonus: +Ⓜ{paid:,.0f}!"
+        side_title = "Over" if side == "over" else "Under"
+        line_txt = line_text(res["locked_line"], m["ou_unit"])
+        new_txt = line_text(res["new_line"], m["ou_unit"])
+        fee_bits = []
+        if res["fee"]:
+            fee_bits.append(f"Ⓜ{res['fee']:,.0f} entry fee")
+        if res["late"]:
+            fee_bits.append(f"Ⓜ{res['late']:,.2f} late fee")
+        extra = f" (plus {' and '.join(fee_bits)})" if fee_bits else ""
+        return (f"Bet Ⓜ{res['stake']:,.2f} on {side_title} {line_txt} (pays Ⓜ{res['shares']:,.2f} if right){extra}. "
+                f"Line is now {new_txt}.{bonus_note}")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def cashout_line_bet(db, user_id, bet_id):
+    """Cash out an open Moving-Line bet early using the formula and move the line back."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        bet = db.execute("SELECT * FROM line_bets WHERE id = ?", (bet_id,)).fetchone()
+        if bet is None or bet["user_id"] != user_id:
+            raise TradeError("Bet not found.")
+        if bet["status"] != "open":
+            raise TradeError("That bet is already closed.")
+        m = db.execute("SELECT * FROM markets WHERE id = ?", (bet["market_id"],)).fetchone()
+        if m is None or not is_moving_line(m) or market_state(m) != "open":
+            raise TradeError("This market is no longer open for cash-outs.")
+        block = trade_block_reason(db, user_id, m["id"])
+        if block:
+            raise TradeError(block)
+        outs = get_outcomes(db, m["id"])
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        q = quote_moving_line_cashout(m, bet, move_line=True)
+        now = now_str()
+        t = late_multiplier(m)
+        side_title = "Over" if bet["side"] == "over" else "Under"
+        line_txt = line_text(bet["locked_line"], m["ou_unit"])
+        outcome_id = outs[0]["id"] if bet["side"] == "over" else outs[1]["id"]
+        db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (q["new_line"], m["id"]))
+        db.execute("UPDATE line_bets SET status = 'cashed_out', payout = ?, closed_at = ? WHERE id = ?",
+                   (q["gross"], now, bet_id))
+        if q["gross"] > 0:
+            db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (q["gross"], user_id))
+        log_activity(db, user_id, "sell", q["gross"], m,
+                     f"Cashed out {side_title} {line_txt} (Ⓜ{bet['stake']:,.2f} stake) for Ⓜ{q['gross']:,.2f}")
+        if q["late"]:
+            payee = m["created_by"] if m["created_by"] not in (None, user_id) else None
+            payee_name = creator_name(db, m) if payee else None
+            db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (q["late"], user_id))
+            log_activity(db, user_id, "fee", -q["late"], m,
+                         f"Late trading fee (×{fmt_number(t)}, cash-out of {side_title} {line_txt})"
+                         + (f", paid to {payee_name}" if payee else ""))
+            if payee:
+                db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (q["late"], payee))
+                log_activity(db, payee, "earning", q["late"], m, f"Late trading fee from {user['username']}")
+            else:
+                add_to_lottery_pot(db, q["late"], "fee")
+        db.execute(
+            "INSERT INTO trades (user_id, market_id, outcome_id, side, shares, amount, created_at, via) "
+            "VALUES (?, ?, ?, 'for', ?, ?, ?, 'cashout')",
+            (user_id, m["id"], outcome_id, -cents(2.0 * bet["stake"]), -q["gross"], now),
+        )
+        snapshot_prices(db, m["id"], m["b"])
+        process_line_limit_orders(db, m["id"])
+        db.execute("COMMIT")
+        new_txt = line_text(q["new_line"], m["ou_unit"])
+        late_txt = f" (minus Ⓜ{q['late']:,.2f} late fee)" if q["late"] else ""
+        return f"Cashed out {side_title} {line_txt} for Ⓜ{q['gross']:,.2f}{late_txt}. Line is now {new_txt}."
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def _try_fill_line_limit_order(db, m, outs, order):
+    """Attempt to fill a triggered Moving-Line limit order up to its target_line and user's cash.
+    Must be called inside an open transaction."""
+    uid = order["user_id"]
+    market_id = m["id"]
+    if trade_block_reason(db, uid, market_id) or overdue_block(db, uid):
+        return None
+    user = db.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    if user is None:
+        return None
+    side = "over" if order["outcome_id"] == outs[0]["id"] else "under"
+    target = round_tenth(order["target_line"])
+    rem_cents = lmsr.to_cents(order["remaining"])
+    if rem_cents < lmsr.to_cents(MIN_BET):
+        return None
+    fee = entry_fee_due(db, m, uid)
+
+    def fits(stake_c):
+        st = lmsr.from_cents(stake_c)
+        try:
+            q = quote_moving_line_bet(m, side, st, balance=user["balance"], fee=fee)
+        except TradeError:
+            return False
+        return (q["locked_line"] <= target + 1e-9) if side == "over" else (q["locked_line"] >= target - 1e-9)
+
+    min_c = lmsr.to_cents(MIN_BET)
+    if not fits(min_c):
+        return None
+    if fits(rem_cents):
+        fill_c = rem_cents
+    else:
+        lo, hi, best = min_c, rem_cents, min_c
+        while lo <= hi:
+            mid_c = (lo + hi) // 2
+            if fits(mid_c):
+                best = mid_c
+                lo = mid_c + 1
+            else:
+                hi = mid_c - 1
+        fill_c = best
+    stake = lmsr.from_cents(fill_c)
+    res = _apply_line_bet(db, m, outs, user, side, stake, via="limit")
+    new_rem_c = max(0, rem_cents - fill_c)
+    new_rem = lmsr.from_cents(new_rem_c)
+    new_status = "filled" if new_rem_c < min_c else "open"
+    db.execute("UPDATE limit_orders SET remaining = ?, status = ?, updated_at = ? WHERE id = ?",
+               (new_rem, new_status, now_str(), order["id"]))
+    return {"order_id": order["id"], "user_id": uid, "side": side,
+            "stake": res["stake"], "locked_line": res["locked_line"], "new_line": res["new_line"]}
+
+
+def process_line_limit_orders(db, market_id, max_steps=50):
+    """Fill triggered open Moving-Line limit orders in best-target-line then FIFO order.
+    Must be called inside an open DB transaction."""
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+    if m is None or not is_moving_line(m) or market_state(m) != "open":
+        return []
+    fills = []
+    skipped = {}
+    for _ in range(max_steps):
+        m = db.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+        outs = get_outcomes(db, market_id)
+        if len(outs) < 2:
+            break
+        cur_line = exact_line(m["ou_line"])
+        orders = db.execute(
+            "SELECT * FROM limit_orders WHERE market_id = ? AND status = 'open' AND target_line IS NOT NULL ORDER BY id ASC",
+            (market_id,),
+        ).fetchall()
+        candidates = []
+        for o in orders:
+            tl = round_tenth(o["target_line"])
+            is_over = (o["outcome_id"] == outs[0]["id"])
+            if is_over and cur_line <= tl + 1e-9:
+                candidates.append((-(tl - cur_line), o["id"], o))
+            elif (not is_over) and cur_line >= tl - 1e-9:
+                candidates.append((-(cur_line - tl), o["id"], o))
+        if not candidates:
+            break
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        filled_any = False
+        for _, oid, order in candidates:
+            u_row = db.execute("SELECT balance FROM users WHERE id = ?", (order["user_id"],)).fetchone()
+            state_key = (lmsr.to_cents(u_row["balance"]) if u_row else 0, cur_line)
+            if skipped.get(oid) == state_key:
+                continue
+            res = _try_fill_line_limit_order(db, m, outs, order)
+            if res is not None:
+                fills.append(res)
+                skipped.pop(oid, None)
+                filled_any = True
+                break
+            skipped[oid] = state_key
+        if not filled_any:
+            break
+    if fills:
+        snapshot_prices(db, market_id, m["b"])
+    return fills
+
+
+def place_line_limit_order(db, user_id, market_id, outcome_id, stake, target_line):
+    """Create a standing Moving-Line limit order (Over at <= target_line, Under at >= target_line)."""
+    if not math.isfinite(stake) or stake > MAX_TRADE_VALUE:
+        raise TradeError(f"Enter an amount up to {MAX_TRADE_VALUE:,.0f}.")
+    stake = cents(stake)
+    if stake < MIN_BET - EPS:
+        raise TradeError(f"Minimum bet is Ⓜ{MIN_BET:.0f}.")
+    if not math.isfinite(target_line) or abs(target_line) >= 1e9:
+        raise TradeError("Enter a valid target line.")
+    target_line = round_tenth(target_line)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        m = db.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+        if m is None or not is_moving_line(m):
+            raise TradeError("Market not found.")
+        if market_state(m) != "open":
+            raise TradeError("This market is no longer accepting bets.")
+        block = trade_block_reason(db, user_id, market_id) or overdue_block(db, user_id)
+        if block:
+            raise TradeError(block)
+        if m["line_min"] is not None and target_line < m["line_min"]:
+            raise TradeError(f"Target line can't be below the market minimum ({ou_text(m['line_min'], m['ou_unit'])}).")
+        if m["line_max"] is not None and target_line > m["line_max"]:
+            raise TradeError(f"Target line can't be above the market maximum ({ou_text(m['line_max'], m['ou_unit'])}).")
+        outs = get_outcomes(db, market_id)
+        ids = [o["id"] for o in outs]
+        if outcome_id not in ids:
+            raise TradeError("Unknown outcome.")
+        side_title = "Over" if outcome_id == outs[0]["id"] else "Under"
+        cond = "or lower" if outcome_id == outs[0]["id"] else "or higher"
+        tl_txt = ou_text(target_line, m["ou_unit"])
+        now = now_str()
+        cur = db.execute(
+            "INSERT INTO limit_orders (user_id, market_id, outcome_id, side, action, limit_price, target_line, "
+            "amount, remaining, status, created_at, updated_at) VALUES (?, ?, ?, 'for', 'buy', 0.5, ?, ?, ?, 'open', ?, ?)",
+            (user_id, market_id, outcome_id, target_line, stake, stake, now, now),
+        )
+        oid = cur.lastrowid
+        fills = process_line_limit_orders(db, market_id)
+        order = db.execute("SELECT * FROM limit_orders WHERE id = ?", (oid,)).fetchone()
+        db.execute("COMMIT")
+        my_fills = [f for f in fills if f["order_id"] == oid]
+        filled_stake = sum(f["stake"] for f in my_fills)
+        if order["status"] == "filled":
+            locked_txt = line_text(my_fills[-1]["locked_line"], m["ou_unit"])
+            return f"Limit bet filled immediately: Ⓜ{filled_stake:,.2f} on {side_title} {locked_txt} (target {tl_txt})."
+        if my_fills:
+            return (f"Limit bet partially filled (Ⓜ{filled_stake:,.2f} on {side_title}). "
+                    f"Remaining Ⓜ{order['remaining']:,.2f} stays open at {tl_txt} {cond}.")
+        return (f"Limit bet placed: Ⓜ{stake:,.2f} on {side_title} at {tl_txt} {cond}. "
+                f"Your cash stays spendable until it triggers.")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
 def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False):
     """Pay out a market. `automatic` is used when a challenge window ends: it only goes ahead if the proposed
     result is still the same, the window is over and nobody has an unhandled dispute."""
@@ -2455,6 +2947,49 @@ def resolve_market(db, market_id, outcome_id, resolved_by=None, automatic=False)
                     or db.execute("SELECT 1 FROM disputes WHERE market_id = ? AND handled_at IS NULL",
                                   (market_id,)).fetchone()):
                 raise TradeError("Not ready to finalize.")
+        if is_moving_line(m):
+            actual = m["ou_result"]
+            if actual is None:
+                raise TradeError("Actual measured result is missing for this moving-line market.")
+            now = now_str()
+            act_txt = ou_text(actual, m["ou_unit"])
+            open_bets = db.execute(
+                "SELECT * FROM line_bets WHERE market_id = ? AND status = 'open' ORDER BY id", (market_id,)
+            ).fetchall()
+            winners_count = 0
+            for bet in open_bets:
+                line_txt = line_text(bet["locked_line"], m["ou_unit"], actual)
+                side_title = "Over" if bet["side"] == "over" else "Under"
+                if abs(float(actual) - float(bet["locked_line"])) < 1e-9:
+                    payout = cents(bet["stake"])
+                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (payout, bet["user_id"]))
+                    db.execute("UPDATE line_bets SET status = 'pushed', payout = ?, closed_at = ? WHERE id = ?",
+                               (payout, now, bet["id"]))
+                    log_activity(db, bet["user_id"], "refund", payout, m,
+                                 f"Push: actual {act_txt} matched your line {line_txt} — Ⓜ{payout:,.2f} refunded")
+                elif ((bet["side"] == "over" and float(actual) > float(bet["locked_line"])) or
+                      (bet["side"] == "under" and float(actual) < float(bet["locked_line"]))):
+                    payout = cents(2.0 * bet["stake"])
+                    winners_count += 1
+                    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (payout, bet["user_id"]))
+                    db.execute("UPDATE line_bets SET status = 'won', payout = ?, closed_at = ? WHERE id = ?",
+                               (payout, now, bet["id"]))
+                    log_activity(db, bet["user_id"], "payout", payout, m,
+                                 f"Won: {side_title} {line_txt} (actual {act_txt}) paid Ⓜ{payout:,.2f}")
+                else:
+                    db.execute("UPDATE line_bets SET status = 'lost', payout = 0, closed_at = ? WHERE id = ?",
+                               (now, bet["id"]))
+                    log_activity(db, bet["user_id"], "loss", 0, m,
+                                 f"Lost: {side_title} {line_txt} (actual {act_txt}) paid nothing")
+            db.execute("UPDATE markets SET status = 'resolved', resolved_outcome_id = ?, resolved_at = ?, "
+                       "resolved_by = ?, leftover_paid = 0 WHERE id = ?",
+                       (outcome_id, now, resolved_by, market_id))
+            db.execute("UPDATE disputes SET handled_at = ? WHERE market_id = ? AND handled_at IS NULL",
+                       (now, market_id))
+            db.execute("UPDATE limit_orders SET status = 'cancelled', updated_at = ? "
+                       "WHERE market_id = ? AND status = 'open'", (now, market_id))
+            db.execute("COMMIT")
+            return winners_count
         outs = {o["id"]: o["label"] for o in get_outcomes(db, market_id)}
         # Winning positions: 'for' on the winning outcome, and 'against' on any other outcome in this market.
         winners_for = db.execute("SELECT user_id, shares, outcome_id, side FROM positions "
@@ -2597,6 +3132,9 @@ def cancel_market(db, market_id):
                    "proposed_by = NULL, proposed_at = NULL, finalizes_at = NULL WHERE id = ?", (now_str(), market_id))
         db.execute("UPDATE limit_orders SET status = 'cancelled', updated_at = ? "
                    "WHERE market_id = ? AND status = 'open'", (now_str(), market_id))
+        if is_moving_line(m):
+            db.execute("UPDATE line_bets SET status = 'refunded', payout = stake, closed_at = ? "
+                       "WHERE market_id = ? AND status = 'open'", (now_str(), market_id))
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
@@ -2623,7 +3161,7 @@ def delete_market(db, market_id):
                    (market_id,))
         db.execute("UPDATE proposals SET market_id = NULL WHERE market_id = ?", (market_id,))
         db.execute("UPDATE lottery_draws SET market_id = NULL WHERE market_id = ?", (market_id,))
-        for table in ("limit_orders", "trades", "price_history", "comments", "market_blocks", "market_entries",
+        for table in ("line_bets", "limit_orders", "trades", "price_history", "comments", "market_blocks", "market_entries",
                       "disputes", "clarifications", "outcomes"):
             db.execute(f"DELETE FROM {table} WHERE market_id = ?", (market_id,))
         db.execute("DELETE FROM markets WHERE id = ?", (market_id,))
@@ -2635,7 +3173,7 @@ def delete_market(db, market_id):
 
 def create_market(db, question, description, category, closes_at, labels, b, created_by=None,
                   rules_source="", rules_otherwise="", ou_line=None, ou_unit="", charge_fee=False,
-                  stock_ticker=None, stock_date=None):
+                  stock_ticker=None, stock_date=None, line_step=None, line_min=None, line_max=None):
     db.execute("BEGIN IMMEDIATE")
     try:
         if charge_fee:  # an admin making a market directly pays the same fee as a proposer
@@ -2646,10 +3184,10 @@ def create_market(db, question, description, category, closes_at, labels, b, cre
             log_activity(db, created_by, "fee", -CREATION_FEE, None, f"Market creation fee: “{question}”")
         cur = db.execute(
             "INSERT INTO markets (question, description, category, b, closes_at, created_by, created_at, "
-            "rules_source, rules_otherwise, ou_line, ou_unit, stock_ticker, stock_date) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "rules_source, rules_otherwise, ou_line, ou_unit, stock_ticker, stock_date, line_step, line_min, line_max) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (question, description, category, b, closes_at, created_by, now_str(), rules_source, rules_otherwise,
-             ou_line, ou_unit or "", stock_ticker, stock_date))
+             ou_line, ou_unit or "", stock_ticker, stock_date, line_step, line_min, line_max))
         mid = cur.lastrowid
         for i, label in enumerate(labels):
             db.execute("INSERT INTO outcomes (market_id, label, position) VALUES (?, ?, ?)", (mid, label, i))
@@ -3111,7 +3649,8 @@ def inject_globals():
             "CURRENCY": CURRENCY, "DAILY_BONUS": DAILY_BONUS, "CATEGORIES": CATEGORIES,
             "DISPUTE_HOURS": DISPUTE_HOURS, "CREATION_FEE": CREATION_FEE, "ENTRY_FEE": ENTRY_FEE,
             "CREATOR_MIN_BET": CREATOR_MIN_BET, "LATE_FEE_RATE": LATE_FEE_RATE,
-            "LATE_SNIPE_RATE": LATE_SNIPE_RATE, "LOAN_LATE_FEE": LOAN_LATE_FEE}
+            "LATE_SNIPE_RATE": LATE_SNIPE_RATE, "LOAN_LATE_FEE": LOAN_LATE_FEE,
+            "LINE_STEP_PRESETS": LINE_STEP_PRESETS, "DEFAULT_LINE_STEP": DEFAULT_LINE_STEP}
 
 
 @app.template_filter("ts")
@@ -3973,8 +4512,36 @@ def market(mid):
             if o:
                 lo_side = (lo["side"] if "side" in lo.keys() else None) or "for"
                 cur_p = (1.0 - o["price"]) if lo_side == "against" else o["price"]
-                my_limit_orders.append({**dict(lo), "side": lo_side, "label": side_label(o["label"], lo_side),
-                                        "current_price": cur_p})
+                my_limit_orders.append({
+                    **dict(lo), "side": lo_side, "label": side_label(o["label"], lo_side),
+                    "current_price": cur_p,
+                    "target_line_text": (ou_text(lo["target_line"], m["ou_unit"])
+                                         if lo["target_line"] is not None else None),
+                })
+    my_line_bets = []
+    all_line_bets = []
+    if b["moving_line"]:
+        lb_rows = db.execute(
+            "SELECT lb.*, u.username, u.is_admin FROM line_bets lb JOIN users u ON u.id = lb.user_id "
+            "WHERE lb.market_id = ? ORDER BY CASE WHEN lb.status = 'open' THEN 0 ELSE 1 END, lb.id DESC",
+            (mid,),
+        ).fetchall()
+        for lb in lb_rows:
+            cashout = (quote_moving_line_cashout(m, lb, move_line=True)
+                       if lb["status"] == "open" and b["state"] == "open" else None)
+            if cashout is not None:
+                cashout["new_line_text"] = line_text(cashout["new_line"], m["ou_unit"])
+            item = {
+                **dict(lb),
+                "line_text": line_text(lb["locked_line"], m["ou_unit"],
+                                   m["ou_result"] if m["status"] == "resolved" else None),
+                "cashout": cashout,
+                "max_payout": cents(2.0 * lb["stake"]),
+            }
+            if lb["status"] == "open" or b["m"]["status"] == "resolved":
+                all_line_bets.append(item)
+            if g.user and lb["user_id"] == g.user["id"]:
+                my_line_bets.append(item)
     block_reason = trade_block_reason(db, g.user["id"], mid) if g.user else None
     blocked, all_users = [], []
     if g.user and g.user["is_admin"]:
@@ -3994,6 +4561,7 @@ def market(mid):
     return render_template("market.html", b=b, history=history, trades=trades, comments=comments,
                            trend=trend, pick=pick if pick in {o["id"] for o in b["outcomes"]} else None,
                            my_positions=my_positions, my_limit_orders=my_limit_orders, block_reason=block_reason,
+                           my_line_bets=my_line_bets, all_line_bets=all_line_bets,
                            holders=holders, holder_count=len({x["user_id"] for h in holders for x in h["people"]}),
                            creator=creator, my_entry_fee=my_entry_fee, lottery_info=lottery_info,
                            late_t=late_multiplier(m) if b["state"] == "open" else 0.0,
@@ -4056,6 +4624,24 @@ def how_it_works():
 @app.post("/market/<int:mid>/trade")
 @login_required
 def trade(mid):
+    db = get_db()
+    action = request.form.get("action")
+    mkt = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    if is_moving_line(mkt) and action == "sell":
+        if any(rate_limited(("trade", g.user["id"], window), limit, window) for limit, window in TRADE_LIMITS):
+            log_event("trade_throttled", detail=f"market {mid}")
+            flash("You're trading too fast. Wait a minute and try again.", "error")
+            return redirect(url_for("market", mid=mid))
+        try:
+            bet_id = int(request.form.get("bet_id", "0"))
+            bet = db.execute("SELECT market_id FROM line_bets WHERE id = ?", (bet_id,)).fetchone()
+            if bet is None or bet["market_id"] != mid:
+                raise TradeError("Pick one of your open bets to sell.")
+            flash(cashout_line_bet(db, g.user["id"], bet_id), "success")
+            session["celebrate"] = {"kind": "sell", "from": g.user["balance"], "color": "--no"}
+        except (ValueError, TradeError) as e:
+            flash(str(e) or "Pick one of your open bets to sell.", "error")
+        return redirect(url_for("market", mid=mid))
     try:
         outcome_id = int(request.form["outcome_id"])
         value = float(request.form.get("value", ""))
@@ -4076,15 +4662,41 @@ def trade(mid):
         flash("You're trading too fast. Wait a minute and try again.", "error")
         return redirect(url_for("market", mid=mid))
     try:
-        db = get_db()
-        action = request.form.get("action")
         side = normalize_side(request.form.get("side"))
         if side is None:
             raise TradeError("Unknown side.")
         order_type = (request.form.get("order_type") or "market").strip().lower()
-        mkt = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
         fee_due = bool(mkt) and entry_fee_due(db, mkt, g.user["id"]) > 0
-        if order_type == "limit":
+        if is_moving_line(mkt):
+            outs = get_outcomes(db, mid)
+            ids = [o["id"] for o in outs]
+            if outcome_id not in ids:
+                raise TradeError("Unknown outcome.")
+            ml_side = "over" if outcome_id == outs[0]["id"] else "under"
+            if order_type == "limit":
+                try:
+                    target_line = float(request.form.get("target_line", "").replace(",", "").strip())
+                    if not math.isfinite(target_line):
+                        raise ValueError
+                except ValueError:
+                    raise TradeError("Enter a valid target line.")
+                flash(place_line_limit_order(db, g.user["id"], mid, outcome_id, value, target_line), "success")
+                if fee_due and entry_fee_due(db, mkt, g.user["id"]) == 0:
+                    rescore(db, g.user["id"], mkt["created_by"])
+            else:
+                try:
+                    wl = request.form.get("worst_line", "").strip()
+                    worst_line = float(wl) if wl else None
+                    if worst_line is not None and not math.isfinite(worst_line):
+                        worst_line = None
+                except ValueError:
+                    worst_line = None
+                flash(execute_line_bet(db, g.user["id"], mid, ml_side, value, worst_line=worst_line), "success")
+                if fee_due:
+                    rescore(db, g.user["id"], mkt["created_by"])
+                session["celebrate"] = {"kind": "buy", "from": g.user["balance"],
+                                        "color": "--yes" if ml_side == "over" else "--no"}
+        elif order_type == "limit":
             try:
                 limit_pct = float(request.form.get("limit_pct", ""))
                 if not math.isfinite(limit_pct):
@@ -4109,6 +4721,53 @@ def trade(mid):
                                     "color": color}
     except TradeError as e:
         flash(str(e), "error")
+    return redirect(url_for("market", mid=mid))
+
+
+@app.post("/line-bets/<int:bid>/cashout")
+@login_required
+def cashout_line_bet_route(bid):
+    db = get_db()
+    bet = db.execute("SELECT market_id FROM line_bets WHERE id = ?", (bid,)).fetchone()
+    try:
+        msg = cashout_line_bet(db, g.user["id"], bid)
+        flash(msg, "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    nxt = (request.form.get("next") or "").strip()
+    if nxt.startswith("/") and not nxt.startswith("//"):
+        return redirect(nxt)
+    if bet:
+        return redirect(url_for("market", mid=bet["market_id"]))
+    return redirect(url_for("portfolio"))
+
+
+@app.post("/market/<int:mid>/cashout-position")
+@login_required
+def cashout_position_route(mid):
+    if any(rate_limited(("trade", g.user["id"], window), limit, window) for limit, window in TRADE_LIMITS):
+        log_event("trade_throttled", detail=f"market {mid}")
+        flash("You're trading too fast. Wait a minute and try again.", "error")
+        return redirect(url_for("market", mid=mid))
+    db = get_db()
+    try:
+        outcome_id = int(request.form["outcome_id"])
+        side = normalize_side(request.form.get("side"))
+        if side is None:
+            raise TradeError("Unknown side.")
+        pos = db.execute(
+            "SELECT shares FROM positions WHERE user_id = ? AND outcome_id = ? AND side = ?",
+            (g.user["id"], outcome_id, side),
+        ).fetchone()
+        if pos is None or pos["shares"] <= 1e-6:
+            raise TradeError("You don't have any shares in that position to cash out.")
+        flash(execute_trade(db, g.user["id"], mid, outcome_id, "sell", pos["shares"], side=side), "success")
+        session["celebrate"] = {"kind": "sell", "from": g.user["balance"], "color": "--no"}
+    except (KeyError, ValueError, TradeError) as e:
+        flash(str(e) or "Could not cash out that position.", "error")
+    nxt = (request.form.get("next") or "").strip()
+    if nxt.startswith("/") and not nxt.startswith("//"):
+        return redirect(nxt)
     return redirect(url_for("market", mid=mid))
 
 
@@ -4155,6 +4814,31 @@ def quote():
     if oid not in ids:
         return jsonify(ok=False, error="Unknown outcome.")
     i = ids.index(oid)
+    if is_moving_line(m):
+        ml_side = "over" if i == 0 else "under"
+        balance = None
+        try:
+            if g.user:
+                block = trade_block_reason(db, g.user["id"], mid) or overdue_block(db, g.user["id"])
+                if block:
+                    raise TradeError(block)
+                balance = g.user["balance"]
+                fee = entry_fee_due(db, m, g.user["id"])
+            else:
+                fee = ENTRY_FEE if (m["created_by"] is not None or is_lottery_market(db, m)) else 0.0
+            q = quote_moving_line_bet(m, ml_side, value, balance=balance, fee=fee)
+        except TradeError as e:
+            return jsonify(ok=False, error=str(e))
+        late_to = creator_name(db, m) if m["created_by"] is not None and not (g.user and g.user["id"] == m["created_by"]) else None
+        return jsonify(
+            ok=True, moving_line=True, side=ml_side, shares=q["shares"], coins=q["stake"],
+            entry_fee=q["fee"], creator=fee_payee_name(db, m) if q["fee"] else creator_name(db, m),
+            late_fee=q["late"], late_multiplier=late_multiplier(m), late_fee_to=late_to,
+            current_line=q["current_line"], locked_line=q["locked_line"], new_line=q["new_line"],
+            locked_text=line_text(q["locked_line"], m["ou_unit"]),
+            new_text=line_text(q["new_line"], m["ou_unit"]),
+            avg_price=0.5, new_price=0.5, est_bonus=0.0, unwind=None, buy=None,
+        )
     balance = held = None  # logged-out visitors still get a price preview
     opp_held = 0.0
     try:
@@ -4285,10 +4969,35 @@ def portfolio():
             "label": side_label(lo["label"], lo_side),
             "current_price": cur_p,
             "state": b["state"],
+            "moving_line": b["moving_line"],
+            "target_line_text": (ou_text(lo["target_line"], b["m"]["ou_unit"])
+                                 if lo["target_line"] is not None else None),
         })
+    active_line_bets, settled_line_bets = [], []
+    for lb in db.execute(
+        "SELECT lb.*, m.question FROM line_bets lb JOIN markets m ON m.id = lb.market_id "
+        "WHERE lb.user_id = ? ORDER BY lb.id DESC", (uid,)
+    ).fetchall():
+        if lb["market_id"] not in bundles:
+            m_row = db.execute("SELECT * FROM markets WHERE id = ?", (lb["market_id"],)).fetchone()
+            bundles[lb["market_id"]] = bundle(db, m_row)
+        b = bundles[lb["market_id"]]
+        cashout = (quote_moving_line_cashout(b["m"], lb, move_line=True)
+                   if lb["status"] == "open" and b["state"] == "open" else None)
+        item = {
+            **dict(lb), "b": b,
+            "line_text": line_text(lb["locked_line"], b["m"]["ou_unit"],
+                                   b["m"]["ou_result"] if b["m"]["status"] == "resolved" else None),
+            "cashout": cashout,
+            "max_payout": cents(2.0 * lb["stake"]),
+        }
+        (active_line_bets if lb["status"] == "open" else settled_line_bets).append(item)
     return render_template("portfolio.html", active=active, settled=settled, trades=trades, worth=worth,
-                           invested=invested, rows_total=sum(i["value"] for i in active),
-                           loan_totals=loan_totals, limit_orders=limit_orders)
+                           invested=invested,
+                           rows_total=sum(i["value"] for i in active) + sum(
+                               (lb["cashout"]["gross"] if lb["cashout"] else 0.0) for lb in active_line_bets),
+                           loan_totals=loan_totals, limit_orders=limit_orders,
+                           active_line_bets=active_line_bets, settled_line_bets=settled_line_bets)
 
 
 @app.post("/limit-orders/<int:oid>/cancel")
@@ -5941,7 +6650,15 @@ def read_market_form(f):
     # "multi" (or no kind at all) takes the outcome list as typed.
     kind = f.get("kind")
     ou_line, ou_unit = None, ""
-    if kind == "overunder":
+    line_step = line_min = line_max = None
+    if kind == "movingline":
+        ml, error = parse_moving_line_fields(f)
+        if error:
+            return None, error
+        ou_line, ou_unit = ml["ou_line"], ml["ou_unit"]
+        line_step, line_min, line_max = ml["line_step"], ml["line_min"], ml["line_max"]
+        labels = ["Over", "Under"]
+    elif kind == "overunder":
         ou_line, ou_unit, error = parse_ou(f)
         if error:
             return None, error
@@ -5979,6 +6696,9 @@ def read_market_form(f):
         "b": market_b(len(labels)),
         "ou_line": ou_line,
         "ou_unit": ou_unit,
+        "line_step": line_step,
+        "line_min": line_min,
+        "line_max": line_max,
         "stock_ticker": stock_ticker,
         "stock_date": stock_date,
     }, None
@@ -6005,6 +6725,9 @@ def read_stake(f, labels):
 
 def place_creator_stake(db, mid, user_id, pick, amount):
     """The creator's opening bet: a normal trade on their own market (no entry fee, since they're the creator)."""
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    if is_moving_line(m):
+        return execute_line_bet(db, user_id, mid, "over" if pick == 0 else "under", amount)
     outcome_id = get_outcomes(db, mid)[pick]["id"]
     return execute_trade(db, user_id, mid, outcome_id, "buy", amount)
 
@@ -6028,7 +6751,8 @@ def admin_create():
         mid = create_market(db, fields["question"], fields["description"], fields["category"],
                             fields["closes_at"], fields["labels"], fields["b"], g.user["id"],
                             fields["rules_source"], fields["rules_otherwise"], fields["ou_line"], fields["ou_unit"],
-                            charge_fee=True, stock_ticker=fields["stock_ticker"], stock_date=fields["stock_date"])
+                            charge_fee=True, stock_ticker=fields["stock_ticker"], stock_date=fields["stock_date"],
+                            line_step=fields["line_step"], line_min=fields["line_min"], line_max=fields["line_max"])
     except TradeError as e:
         flash(str(e), "error")
         return redirect(url_for("admin"))
@@ -6084,11 +6808,12 @@ def propose():
                          f"Opening bet held: Ⓜ{stake:,.2f} on “{fields['labels'][pick]}” for “{fields['question']}”")
             db.execute(
                 "INSERT INTO proposals (user_id, question, description, category, outcomes, closes_at, created_at, "
-                "rules_source, rules_otherwise, ou_line, ou_unit, fee, stake, stake_pick, stake_label, "
-                "stock_ticker, stock_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "rules_source, rules_otherwise, ou_line, ou_unit, line_step, line_min, line_max, fee, stake, stake_pick, stake_label, "
+                "stock_ticker, stock_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (g.user["id"], fields["question"], fields["description"], fields["category"],
                  json.dumps(fields["labels"]), fields["closes_at"], now_str(),
-                 fields["rules_source"], fields["rules_otherwise"], fields["ou_line"], fields["ou_unit"], CREATION_FEE,
+                 fields["rules_source"], fields["rules_otherwise"], fields["ou_line"], fields["ou_unit"],
+                 fields["line_step"], fields["line_min"], fields["line_max"], CREATION_FEE,
                  stake, pick, fields["labels"][pick], fields["stock_ticker"], fields["stock_date"]))
             db.execute("COMMIT")
         except TradeError as e:
@@ -6196,7 +6921,8 @@ def admin_review(pid):
         mid = create_market(db, fields["question"], fields["description"], fields["category"],
                             fields["closes_at"], fields["labels"], fields["b"], p["user_id"],
                             fields["rules_source"], fields["rules_otherwise"], fields["ou_line"], fields["ou_unit"],
-                            stock_ticker=fields["stock_ticker"], stock_date=fields["stock_date"])
+                            stock_ticker=fields["stock_ticker"], stock_date=fields["stock_date"],
+                            line_step=fields["line_step"], line_min=fields["line_min"], line_max=fields["line_max"])
         db.execute("UPDATE proposals SET market_id = ? WHERE id = ?", (mid, pid))
         bet_note = ""
         if p["stake"] > 0:
@@ -6218,8 +6944,18 @@ def admin_review(pid):
             "outcomes": "\n".join(json.loads(p["outcomes"])),
             "closes_at": parse_dt(p["closes_at"]).strftime("%Y-%m-%dT%H:%M")}
     if p["ou_line"] is not None:
-        form.update(kind="overunder", ou_line=fmt_number(p["ou_line"]).replace(",", ""), ou_unit=p["ou_unit"],
-                    stock_ticker=p["stock_ticker"] or "", stock_date=p["stock_date"] or "")
+        if "line_step" in p.keys() and p["line_step"] is not None:
+            form.update(
+                kind="movingline",
+                ou_line=fmt_number(p["ou_line"]).replace(",", ""),
+                ou_unit=p["ou_unit"],
+                line_step=str(p["line_step"]),
+                line_min="" if p["line_min"] is None else fmt_number(p["line_min"]).replace(",", ""),
+                line_max="" if p["line_max"] is None else fmt_number(p["line_max"]).replace(",", ""),
+            )
+        else:
+            form.update(kind="overunder", ou_line=fmt_number(p["ou_line"]).replace(",", ""), ou_unit=p["ou_unit"],
+                        stock_ticker=p["stock_ticker"] or "", stock_date=p["stock_date"] or "")
     return render_template("review_proposal.html", p=p, form=form)
 
 
@@ -6240,11 +6976,11 @@ def admin_propose_result(mid):
                     raise ValueError
             except ValueError:
                 raise TradeError("Enter the actual number, like 87.3.")
-            if actual == m["ou_line"]:
+            if actual == m["ou_line"] and not is_moving_line(m):
                 raise TradeError(f"{ou_text(actual, m['ou_unit'])} is exactly on the line, so neither side wins "
                                  "(a “push”). Use Cancel & refund to give everyone their money back.")
             over, under = get_outcomes(db, mid)
-            outcome_id = over["id"] if actual > m["ou_line"] else under["id"]
+            outcome_id = over["id"] if actual >= m["ou_line"] else under["id"]
         else:
             outcome_id = int(request.form.get("outcome_id", 0))
         propose_result(db, mid, outcome_id, g.user["id"])
@@ -6665,7 +7401,7 @@ def delete_account(db, user_id):
         for r in db.execute("SELECT DISTINCT market_id FROM trades WHERE user_id = ? ORDER BY market_id",
                             (user_id,)).fetchall():
             reversed_total += refund_user_in_market(db, user_id, r["market_id"], "Refund (account deleted)")
-        for table in ("lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
+        for table in ("line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
                       "activity", "comment_mutes", "trade_bans", "proposals"):
             db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM market_entries WHERE creator_id = ?", (user_id,))
