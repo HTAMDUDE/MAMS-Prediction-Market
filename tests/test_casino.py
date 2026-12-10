@@ -91,7 +91,7 @@ def test_slot_spin_moves_the_right_money(env, monkeypatch):
     db.close()
 
 
-@pytest.mark.parametrize("bet", [0, 0.5, 251, float("nan"), float("inf")])
+@pytest.mark.parametrize("bet", [0, -5, 0.001, 1000.01, float("nan"), float("inf")])
 def test_bet_limits(env, bet):
     uid = make_user("alice")
     db = appmod.connect()
@@ -251,4 +251,15 @@ def test_casino_losses_go_into_the_lottery_pot(env, monkeypatch):
     appmod.start_blackjack(db, uid, 25)
     appmod.blackjack_action(db, uid, "stand")            # 16 vs 19: lost 25
     assert pot()["pot"] == start + 35 and pot()["casino_inflows"] == 35
+    db.close()
+
+
+def test_no_bet_size_limit(env, monkeypatch):
+    uid = make_user("alice", balance=5000.0)
+    db = appmod.connect()
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "lemon", "lemon"])
+    appmod.play_slots(db, uid, 5000)            # the whole balance
+    assert balance(db, uid) == 40000.0
+    appmod.play_slots(db, uid, 0.01)            # and a single cent
+    assert balance(db, uid) == 40000.07
     db.close()

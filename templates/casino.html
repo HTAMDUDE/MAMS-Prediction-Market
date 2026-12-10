@@ -4,10 +4,10 @@
   <form method="post" action="{{ action }}" class="stack casino-bet">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="field">
-      <span>Bet (Ⓜ{{ CASINO_MIN_BET|int }}–{{ CASINO_MAX_BET|int }})</span>
+      <span>Bet <em class="muted">(up to your Ⓜ{{ own_cash|money }} of own cash)</em></span>
       <div class="amount-box">
         <span class="prefix" aria-hidden="true">Ⓜ</span>
-        <input type="number" name="bet" min="{{ CASINO_MIN_BET }}" max="{{ CASINO_MAX_BET }}" step="0.01" value="10"
+        <input type="number" name="bet" min="0.01" step="0.01" value="10"
                inputmode="decimal" required aria-label="Bet amount" {{ 'disabled' if disabled }}>
       </div>
     </div>

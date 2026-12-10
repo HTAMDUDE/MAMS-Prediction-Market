@@ -129,8 +129,6 @@ LOTTERY_DRAW_HOUR = 14            # 2:45 PM school time
 LOTTERY_DRAW_MINUTE = 45
 # Casino (slots and blackjack). Bets come only from a player's own cash, never from loans. Whatever a player loses
 # on a game goes into the weekly lottery pot; winnings are paid by the house.
-CASINO_MIN_BET = 1.0
-CASINO_MAX_BET = 250.0
 CASINO_LIMITS = ((30, 60), (300, 3600))  # games started per user: 30 a minute, 300 an hour
 OWNER_USERNAME = os.environ.get("MAMS_OWNER", "Kaushik").strip()
 # Optional. When set, the owner account only gets owner powers once it has confirmed this email address, so if the
@@ -5602,8 +5600,8 @@ def _casino_check_bet(db, user_id, bet, extra=False):
     if not isinstance(bet, (int, float)) or not math.isfinite(bet):
         raise TradeError("Enter an amount to bet.")
     bet = cents(bet)
-    if not extra and not (CASINO_MIN_BET - EPS <= bet <= CASINO_MAX_BET + EPS):
-        raise TradeError(f"Bets are Ⓜ{CASINO_MIN_BET:,.0f} to Ⓜ{CASINO_MAX_BET:,.0f}.")
+    if bet < 0.01:  # no size limit: any amount of the player's own cash
+        raise TradeError("Enter an amount to bet.")
     if db.execute("SELECT 1 FROM trade_bans WHERE user_id = ?", (user_id,)).fetchone():
         raise TradeError("An admin has turned off betting for your account.")
     block = overdue_block(db, user_id)
@@ -5803,8 +5801,7 @@ def casino_page():
         own_cash = max(0.0, cents(g.user["balance"] - owed))
     paytable = [(casino.slot_emoji(k) * 3, v[2]) for k, v in reversed(list(casino.SLOT_SYMBOLS.items()))]
     return render_template("casino.html", hand=hand, last_slots=last_slots, recent=recent, totals=totals,
-                           own_cash=own_cash, paytable=paytable, CASINO_MIN_BET=CASINO_MIN_BET,
-                           CASINO_MAX_BET=CASINO_MAX_BET, two_cherries=casino.SLOT_TWO_CHERRIES,
+                           own_cash=own_cash, paytable=paytable, two_cherries=casino.SLOT_TWO_CHERRIES,
                            cherry_emoji=casino.slot_emoji("cherry"),
                            overdue_message=overdue_block(db, g.user["id"]) if g.user else None)
 
