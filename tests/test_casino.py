@@ -1,0 +1,236 @@
+import json
+import os
+import re
+import sys
+import tempfile
+from fractions import Fraction
+from itertools import product
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ["MAMS_DB"] = os.path.join(tempfile.mkdtemp(), "test_casino.db")
+
+import app as appmod  # noqa: E402
+import casino  # noqa: E402
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    old_db = appmod.DB_PATH
+    appmod.DB_PATH = str(tmp_path / "casino.db")
+    monkeypatch.setattr(appmod, "OWNER_USERNAME", "")
+    monkeypatch.delenv("MAMS_CASINO", raising=False)
+    appmod.init_db()
+    appmod.app.config["TESTING"] = True
+    appmod.clear_rate_limits()
+    try:
+        yield appmod.app.test_client()
+    finally:
+        appmod.DB_PATH = old_db
+
+
+def csrf(resp):
+    return re.search(r'name="csrf_token" value="([0-9a-f]+)"', resp.get_data(as_text=True)).group(1)
+
+
+def make_user(name, balance=1000.0, is_admin=0):
+    db = appmod.connect()
+    cur = db.execute(
+        "INSERT INTO users (username, password_hash, balance, is_admin, created_at, email, email_verified) "
+        "VALUES (?, ?, ?, ?, ?, ?, 1)",
+        (name, appmod.generate_password_hash("secret1"), balance, is_admin, appmod.now_str(), f"{name}@example.com"),
+    )
+    db.commit()
+    db.close()
+    return cur.lastrowid
+
+
+def login(client, username):
+    r = client.get("/login")
+    return client.post("/login", data={"username": username, "password": "secret1", "csrf_token": csrf(r)},
+                       follow_redirects=True)
+
+
+def balance(db, uid):
+    return db.execute("SELECT balance FROM users WHERE id = ?", (uid,)).fetchone()["balance"]
+
+
+def rig(monkeypatch, *cards):
+    """Make the next shoe deal `cards` in this order (player, dealer, player, dealer, then any hits)."""
+    monkeypatch.setattr(casino, "new_shoe", lambda: list(reversed(cards)))
+
+
+# ---------------------------------------------------------------- slots
+
+def test_slots_pay_back_less_than_is_bet():
+    total = sum(w for _, w, _ in casino.SLOT_SYMBOLS.values())
+    ev = hit = Fraction(0)
+    for reels in product(casino.SLOT_SYMBOLS, repeat=3):
+        p = Fraction(1)
+        for k in reels:
+            p *= Fraction(casino.SLOT_SYMBOLS[k][1], total)
+        m = casino.slot_multiplier(reels)
+        ev += p * m
+        hit += p if m else 0
+    assert 0.9 < ev < 0.97   # the house keeps a small edge
+    assert 0.3 < hit < 0.45  # but something wins fairly often
+
+
+def test_slot_spin_moves_the_right_money(env, monkeypatch):
+    uid = make_user("alice")
+    db = appmod.connect()
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["seven", "seven", "seven"])
+    row = appmod.play_slots(db, uid, 10)
+    assert row["payout"] == 1500.0 and balance(db, uid) == 2490.0
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
+    appmod.play_slots(db, uid, 10)
+    assert balance(db, uid) == 2480.0
+    kinds = [r["kind"] for r in db.execute("SELECT kind FROM activity WHERE user_id = ?", (uid,))]
+    assert kinds == ["casino"] * 3  # bet + win, then bet
+    db.close()
+
+
+@pytest.mark.parametrize("bet", [0, 0.5, 251, float("nan"), float("inf")])
+def test_bet_limits(env, bet):
+    uid = make_user("alice")
+    db = appmod.connect()
+    with pytest.raises(appmod.TradeError):
+        appmod.play_slots(db, uid, bet)
+    assert balance(db, uid) == 1000.0
+    db.close()
+
+
+def test_cannot_gamble_borrowed_money(env):
+    lender, uid = make_user("lender"), make_user("alice", balance=50.0)
+    db = appmod.connect()
+    db.execute("INSERT INTO loans (lender_id, borrower_id, principal, rate, days, owed, status, created_at) "
+               "VALUES (?, ?, 40, 5, 7, 40, 'active', ?)", (lender, uid, appmod.now_str()))
+    db.commit()
+    with pytest.raises(appmod.TradeError, match="borrowed"):
+        appmod.play_slots(db, uid, 20)  # only Ⓜ10 of the Ⓜ50 is really theirs
+    appmod.play_slots(db, uid, 10)
+    db.close()
+
+
+# ---------------------------------------------------------------- blackjack
+
+def test_blackjack_pays_three_to_two(env, monkeypatch):
+    uid = make_user("alice")
+    rig(monkeypatch, "A♠", "9♥", "K♦", "7♣")
+    db = appmod.connect()
+    row = appmod.start_blackjack(db, uid, 100)
+    assert row["status"] == "done" and row["result"] == "blackjack" and row["payout"] == 250.0
+    assert balance(db, uid) == 1150.0
+    db.close()
+
+
+def test_dealer_blackjack_ends_the_hand(env, monkeypatch):
+    uid = make_user("alice")
+    rig(monkeypatch, "10♠", "A♥", "9♦", "K♣")
+    db = appmod.connect()
+    row = appmod.start_blackjack(db, uid, 100)
+    assert row["result"] == "lose" and balance(db, uid) == 900.0
+    db.close()
+
+
+def test_hit_stand_and_dealer_draws_to_17(env, monkeypatch):
+    uid = make_user("alice")
+    # you 5+6, dealer 10+6; you hit a 9 (20) and stand; dealer draws 2 (18) and stops
+    rig(monkeypatch, "5♠", "10♥", "6♦", "6♣", "9♠", "2♥", "K♠")
+    db = appmod.connect()
+    appmod.start_blackjack(db, uid, 50)
+    row = appmod.blackjack_action(db, uid, "hit")
+    assert row["status"] == "open"
+    row = appmod.blackjack_action(db, uid, "stand")
+    state = json.loads(row["state"])
+    assert state["dealer"] == ["10♥", "6♣", "2♥"]
+    assert row["result"] == "win" and balance(db, uid) == 1050.0
+    db.close()
+
+
+def test_bust_loses_without_dealer_drawing(env, monkeypatch):
+    uid = make_user("alice")
+    rig(monkeypatch, "10♠", "5♥", "6♦", "2♣", "K♠", "9♥")
+    db = appmod.connect()
+    appmod.start_blackjack(db, uid, 50)
+    row = appmod.blackjack_action(db, uid, "hit")
+    assert row["result"] == "lose" and len(json.loads(row["state"])["dealer"]) == 2
+    assert balance(db, uid) == 950.0
+    db.close()
+
+
+def test_double_down(env, monkeypatch):
+    uid = make_user("alice")
+    rig(monkeypatch, "6♠", "10♥", "5♦", "7♣", "10♠")  # 11, double, draw 10 = 21; dealer stands on 17
+    db = appmod.connect()
+    appmod.start_blackjack(db, uid, 100)
+    row = appmod.blackjack_action(db, uid, "double")
+    assert row["bet"] == 200.0 and row["result"] == "win" and row["payout"] == 400.0
+    assert balance(db, uid) == 1200.0
+    with pytest.raises(appmod.TradeError):
+        appmod.blackjack_action(db, uid, "hit")  # the hand is over
+    db.close()
+
+
+def test_push_and_one_hand_at_a_time(env, monkeypatch):
+    uid = make_user("alice")
+    rig(monkeypatch, "10♠", "10♥", "8♦", "8♣")
+    db = appmod.connect()
+    appmod.start_blackjack(db, uid, 100)
+    with pytest.raises(appmod.TradeError, match="Finish"):
+        appmod.start_blackjack(db, uid, 100)
+    assert appmod.net_worths(db)[uid] == 1000.0  # the open hand counts at its bet
+    row = appmod.blackjack_action(db, uid, "stand")
+    assert row["result"] == "push" and balance(db, uid) == 1000.0
+    db.close()
+
+
+def test_page_never_shows_the_hidden_card(env, monkeypatch):
+    make_user("alice")
+    rig(monkeypatch, "10♠", "Q♥", "8♦", "7♣")
+    login(env, "alice")
+    page = env.get("/casino")
+    env.post("/casino/blackjack/deal", data={"csrf_token": csrf(page), "bet": "25"})
+    html = env.get("/casino").get_data(as_text=True)
+    assert "Q<small>♥" in html and "Face-down card" in html
+    assert "7<small>♣" not in html and "7♣" not in html
+    html = env.post("/casino/blackjack/stand", data={"csrf_token": csrf(page)}, follow_redirects=True).get_data(as_text=True)
+    assert "7<small>♣" in html and "You win" in html  # your 18 beats the dealer's 17
+    db = appmod.connect()
+    assert db.execute("SELECT result FROM casino_games").fetchone()["result"] == "win"
+    db.close()
+
+
+def test_routes_and_admin_switch(env, monkeypatch):
+    make_user("admin", is_admin=1)
+    uid = make_user("alice")
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "cherry", "lemon"])
+    login(env, "alice")
+    page = env.get("/casino")
+    assert page.status_code == 200 and 'href="/casino"' in page.get_data(as_text=True)
+    html = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "10"}, follow_redirects=True).get_data(as_text=True)
+    assert "Won Ⓜ20.00" in html
+    assert env.post("/admin/casino", data={"csrf_token": csrf(page)}).status_code == 403
+
+    login(env, "admin")
+    adm = env.get("/admin")
+    env.post("/admin/casino", data={"csrf_token": csrf(adm)})
+    login(env, "alice")
+    page = env.get("/casino")
+    assert "The casino is closed" in page.get_data(as_text=True)
+    html = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "10"}, follow_redirects=True).get_data(as_text=True)
+    assert "casino is closed" in html
+    db = appmod.connect()
+    assert balance(db, uid) == 1010.0
+    db.close()
+
+
+def test_deleting_an_account_removes_its_games(env, monkeypatch):
+    uid = make_user("alice")
+    rig(monkeypatch, "10♠", "10♥", "8♦", "8♣")
+    db = appmod.connect()
+    appmod.start_blackjack(db, uid, 10)
+    appmod.delete_account(db, uid)
+    assert db.execute("SELECT COUNT(*) FROM casino_games").fetchone()[0] == 0
+    db.close()

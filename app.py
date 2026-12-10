@@ -29,6 +29,7 @@ from flask import (Flask, abort, flash, g, jsonify, make_response, redirect, ren
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import casino
 import credit
 import eventlog
 import lmsr
@@ -126,6 +127,11 @@ LOTTERY_MAX_PER_USER = 100        # max tickets one player can buy in a single w
 LOTTERY_DRAW_WEEKDAY = 4          # Friday (Monday = 0)
 LOTTERY_DRAW_HOUR = 14            # 2:45 PM school time
 LOTTERY_DRAW_MINUTE = 45
+# Casino (slots and blackjack). Bets come only from a player's own cash, never from loans. The house keeps a small
+# edge, so on average the casino removes coins rather than creating them; nothing it takes goes anywhere else.
+CASINO_MIN_BET = 1.0
+CASINO_MAX_BET = 250.0
+CASINO_LIMITS = ((30, 60), (300, 3600))  # games started per user: 30 a minute, 300 an hour
 OWNER_USERNAME = os.environ.get("MAMS_OWNER", "Kaushik").strip()
 # Optional. When set, the owner account only gets owner powers once it has confirmed this email address, so if the
 # database is ever reset, whoever signs up first with the owner's username doesn't become owner.
@@ -1462,7 +1468,8 @@ def net_worths(db):
         "(SELECT COUNT(*) FROM loans), (SELECT ROUND(SUM(owed + principal), 2) FROM loans "
         "WHERE status IN ('offered', 'active')), (SELECT COUNT(*) FROM markets WHERE status = 'open'), "
         "(SELECT COUNT(*) FROM lottery_tickets WHERE status = 'open'), "
-        "(SELECT COUNT(*) FROM line_bets WHERE status = 'open')").fetchone())
+        "(SELECT COUNT(*) FROM line_bets WHERE status = 'open'), "
+        "(SELECT COUNT(*) FROM casino_games WHERE status = 'open')").fetchone())
     with _net_worth_lock:
         hit = _net_worth_cache.get("v")
         if hit and hit[0] == version and time.time() - hit[1] < NET_WORTH_TTL:
@@ -1489,6 +1496,9 @@ def _compute_net_worths(db):
     # open (un-evaluated) lottery tickets count as Ⓜ50 each in net worth / leaderboard
     for r in db.execute("SELECT user_id, COUNT(*) AS n FROM lottery_tickets WHERE status = 'open' GROUP BY user_id"):
         worth[r["user_id"]] = worth.get(r["user_id"], 0) + r["n"] * LOTTERY_TICKET_BOOK_VALUE
+    # a blackjack hand being played counts at what was bet on it
+    for r in db.execute("SELECT user_id, SUM(bet) AS bet FROM casino_games WHERE status = 'open' GROUP BY user_id"):
+        worth[r["user_id"]] = worth.get(r["user_id"], 0) + r["bet"]
     return worth
 
 
@@ -3544,6 +3554,7 @@ AUDIT_ACTIONS = {
     "user.delete": "Deleted an account",
     "site.announcement": "Changed the site announcement",
     "site.winter_theme": "Toggled the winter seasonal theme",
+    "site.casino": "Turned the casino on or off",
     "user.auto_hold": "Automatically held a new account for review",
     "user.hold": "Held an account for review",
     "user.approve": "Approved an account",
@@ -3644,6 +3655,7 @@ def inject_globals():
             "announcement": get_setting(get_db(), "announcement"),
             "lottery_banner": get_setting(get_db(), "lottery_banner"),
             "winter_theme_on": winter_theme_enabled(get_db()),
+            "casino_on": casino_enabled(get_db()),
             "celebrate": session.pop("celebrate", None),
             "owner_id": g.get("owner_id"), "is_owner": is_owner(),
             "CURRENCY": CURRENCY, "DAILY_BONUS": DAILY_BONUS, "CATEGORIES": CATEGORIES,
@@ -5031,7 +5043,7 @@ ACTIVITY_FILTERS = {
     "trades": ("buy", "sell"),
     "results": ("payout", "loss", "refund"),
     "fees": ("fee", "earning"),
-    "other": ("signup", "bonus", "admin", "loan", "lottery"),
+    "other": ("signup", "bonus", "admin", "loan", "lottery", "casino"),
 }
 
 
@@ -5576,6 +5588,251 @@ def lottery_sell_bulk():
     except TradeError as e:
         flash(str(e), "error")
     return redirect(url_for("lottery"))
+
+
+# ---------------------------------------------------------------- casino
+# Slots and blackjack (game rules in casino.py). Every game is one transaction: the bet comes out and any winnings go
+# back in together, so a game can never be half-paid. A blackjack hand spans several requests; between them it's an
+# 'open' row in casino_games and its bet counts in net worth.
+
+def _casino_check_bet(db, user_id, bet, extra=False):
+    """Validate a casino bet against the limits and the player's own cash (inside the caller's transaction).
+    Returns the bet in cents. `extra` is for doubling down, which only needs the extra money to be the player's."""
+    if not isinstance(bet, (int, float)) or not math.isfinite(bet):
+        raise TradeError("Enter an amount to bet.")
+    bet = cents(bet)
+    if not extra and not (CASINO_MIN_BET - EPS <= bet <= CASINO_MAX_BET + EPS):
+        raise TradeError(f"Bets are Ⓜ{CASINO_MIN_BET:,.0f} to Ⓜ{CASINO_MAX_BET:,.0f}.")
+    if db.execute("SELECT 1 FROM trade_bans WHERE user_id = ?", (user_id,)).fetchone():
+        raise TradeError("An admin has turned off betting for your account.")
+    block = overdue_block(db, user_id)
+    if block:
+        raise TradeError(block)
+    cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
+    owed = db.execute("SELECT COALESCE(SUM(owed), 0) FROM loans WHERE status = 'active' AND borrower_id = ?",
+                      (user_id,)).fetchone()[0]
+    own = max(0.0, cents(cash - owed))
+    if own + EPS < bet:
+        if own + EPS < cash:
+            raise TradeError(f"You can't gamble with borrowed money (you have Ⓜ{own:,.2f} of your own cash).")
+        raise TradeError(f"You need Ⓜ{bet:,.2f} but have Ⓜ{cash:,.2f}.")
+    return bet
+
+
+def _casino_pay(db, user_id, amount, detail):
+    """Move `amount` into (positive) or out of (negative) a player's balance and log it as casino activity."""
+    if abs(amount) < 0.005:
+        return
+    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (amount, user_id))
+    log_activity(db, user_id, "casino", amount, None, detail)
+
+
+def play_slots(db, user_id, bet):
+    """Spin the slot machine once. Returns the finished casino_games row."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not casino_enabled(db):
+            raise TradeError("The casino is closed right now.")
+        bet = _casino_check_bet(db, user_id, bet)
+        reels = casino.spin_reels()
+        mult = casino.slot_multiplier(reels)
+        payout = cents(bet * mult)
+        shown = " ".join(casino.slot_emoji(k) for k in reels)
+        _casino_pay(db, user_id, -bet, f"Slots: bet Ⓜ{bet:,.2f}")
+        if payout:
+            _casino_pay(db, user_id, payout, f"Slots: {shown} paid Ⓜ{payout:,.2f} ({mult}×)")
+        now = now_str()
+        cur = db.execute("INSERT INTO casino_games (user_id, game, bet, payout, status, result, state, created_at, "
+                         "finished_at) VALUES (?, 'slots', ?, ?, 'done', ?, ?, ?, ?)",
+                         (user_id, bet, payout, "win" if payout else "lose", json.dumps({"reels": reels}), now, now))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+BJ_RESULT_TEXT = {"blackjack": "Blackjack!", "win": "You win", "push": "Push", "lose": "Dealer wins"}
+
+
+def _finish_blackjack(db, game, state):
+    """Play out the dealer (unless the player already lost or the hand is a blackjack) and pay the result."""
+    player_total = casino.hand_value(state["player"])[0]
+    if player_total <= 21 and not casino.is_blackjack(state["player"]) and not casino.is_blackjack(state["dealer"]):
+        casino.dealer_play(state)
+    result, mult = casino.settle(state)
+    payout = cents(game["bet"] * mult)
+    if payout:
+        _casino_pay(db, game["user_id"], payout,
+                    f"Blackjack: {BJ_RESULT_TEXT[result].lower().rstrip('!')}, paid Ⓜ{payout:,.2f}")
+    db.execute("UPDATE casino_games SET status = 'done', result = ?, payout = ?, state = ?, finished_at = ? "
+               "WHERE id = ?", (result, payout, json.dumps(state), now_str(), game["id"]))
+
+
+def open_blackjack_hand(db, user_id):
+    return db.execute("SELECT * FROM casino_games WHERE user_id = ? AND game = 'blackjack' AND status = 'open'",
+                      (user_id,)).fetchone()
+
+
+def start_blackjack(db, user_id, bet):
+    """Deal a new blackjack hand. A blackjack for either side ends it straight away."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not casino_enabled(db):
+            raise TradeError("The casino is closed right now.")
+        if open_blackjack_hand(db, user_id):
+            raise TradeError("Finish the hand you're playing first.")
+        bet = _casino_check_bet(db, user_id, bet)
+        state = casino.deal(casino.new_shoe())
+        _casino_pay(db, user_id, -bet, f"Blackjack: bet Ⓜ{bet:,.2f}")
+        cur = db.execute("INSERT INTO casino_games (user_id, game, bet, status, state, created_at) "
+                         "VALUES (?, 'blackjack', ?, 'open', ?, ?)", (user_id, bet, json.dumps(state), now_str()))
+        game = db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+        if casino.is_blackjack(state["player"]) or casino.is_blackjack(state["dealer"]):
+            _finish_blackjack(db, game, state)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+
+def blackjack_action(db, user_id, action):
+    """hit, stand or double on the player's open hand. Works even if the casino was closed mid-hand."""
+    if action not in ("hit", "stand", "double"):
+        raise TradeError("Unknown move.")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        game = open_blackjack_hand(db, user_id)
+        if game is None:
+            raise TradeError("You don't have a hand in play. Deal a new one.")
+        state = json.loads(game["state"])
+        if action == "double":
+            if len(state["player"]) != 2:
+                raise TradeError("You can only double down on your first two cards.")
+            extra = _casino_check_bet(db, user_id, game["bet"], extra=True)
+            _casino_pay(db, user_id, -extra, f"Blackjack: doubled down for another Ⓜ{extra:,.2f}")
+            db.execute("UPDATE casino_games SET bet = ROUND(bet + ?, 2) WHERE id = ?", (extra, game["id"]))
+            state["doubled"] = True
+            state["player"].append(state["shoe"].pop())
+            game = db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+            _finish_blackjack(db, game, state)
+        elif action == "hit":
+            state["player"].append(state["shoe"].pop())
+            if casino.hand_value(state["player"])[0] >= 21:
+                _finish_blackjack(db, game, state)
+            else:
+                db.execute("UPDATE casino_games SET state = ? WHERE id = ?", (json.dumps(state), game["id"]))
+        else:
+            _finish_blackjack(db, game, state)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return db.execute("SELECT * FROM casino_games WHERE id = ?", (game["id"],)).fetchone()
+
+
+def blackjack_view(game):
+    """What the player may see of a hand: the dealer's second card stays hidden until the hand is over."""
+    if game is None:
+        return None
+    state = json.loads(game["state"])
+    done = game["status"] == "done"
+    dealer = state["dealer"] if done else state["dealer"][:1]
+    card = lambda c: {"rank": casino.card_rank(c), "suit": c[-1], "red": c[-1] in "♥♦"}
+    return {
+        "id": game["id"], "bet": game["bet"], "payout": game["payout"], "done": done,
+        "result": game["result"], "result_text": BJ_RESULT_TEXT.get(game["result"], ""),
+        "player": [card(c) for c in state["player"]], "player_total": casino.hand_value(state["player"])[0],
+        "dealer": [card(c) for c in dealer], "dealer_hidden": not done,
+        "dealer_total": casino.hand_value(dealer)[0], "doubled": state.get("doubled", False),
+        "can_double": not done and len(state["player"]) == 2,
+    }
+
+
+def _casino_rate_limited():
+    if any(rate_limited(("casino", g.user["id"], window), limit, window) for limit, window in CASINO_LIMITS):
+        flash("You're playing too fast. Take a break and try again in a minute.", "error")
+        return True
+    return False
+
+
+def _casino_bet_from_form():
+    try:
+        return float(request.form.get("bet", "").replace(",", "").strip())
+    except ValueError:
+        raise TradeError("Enter an amount to bet.")
+
+
+@app.get("/casino")
+def casino_page():
+    db = get_db()
+    hand = last_slots = None
+    recent, totals, own_cash = [], None, 0.0
+    if g.user:
+        uid = g.user["id"]
+        game = open_blackjack_hand(db, uid)
+        shown_id = session.get("casino_hand")
+        if game is None and shown_id:  # show the hand that just finished until the next deal
+            game = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'blackjack'",
+                              (shown_id, uid)).fetchone()
+        hand = blackjack_view(game)
+        slot_id = session.pop("casino_spin", None)
+        if slot_id:
+            row = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'slots'",
+                             (slot_id, uid)).fetchone()
+            if row:
+                reels = json.loads(row["state"])["reels"]
+                last_slots = {"symbols": [casino.slot_emoji(k) for k in reels], "bet": row["bet"],
+                              "payout": row["payout"], "mult": casino.slot_multiplier(reels)}
+        recent = db.execute("SELECT * FROM casino_games WHERE user_id = ? AND status = 'done' "
+                            "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+        totals = db.execute("SELECT COUNT(*) AS n, COALESCE(SUM(bet), 0) AS bet, COALESCE(SUM(payout), 0) AS paid "
+                            "FROM casino_games WHERE user_id = ? AND status = 'done'", (uid,)).fetchone()
+        owed = db.execute("SELECT COALESCE(SUM(owed), 0) FROM loans WHERE status = 'active' AND borrower_id = ?",
+                          (uid,)).fetchone()[0]
+        own_cash = max(0.0, cents(g.user["balance"] - owed))
+    paytable = [(casino.slot_emoji(k) * 3, v[2]) for k, v in reversed(list(casino.SLOT_SYMBOLS.items()))]
+    return render_template("casino.html", hand=hand, last_slots=last_slots, recent=recent, totals=totals,
+                           own_cash=own_cash, paytable=paytable, CASINO_MIN_BET=CASINO_MIN_BET,
+                           CASINO_MAX_BET=CASINO_MAX_BET, two_cherries=casino.SLOT_TWO_CHERRIES,
+                           cherry_emoji=casino.slot_emoji("cherry"),
+                           overdue_message=overdue_block(db, g.user["id"]) if g.user else None)
+
+
+@app.post("/casino/slots")
+@login_required
+def casino_slots():
+    if not _casino_rate_limited():
+        try:
+            row = play_slots(get_db(), g.user["id"], _casino_bet_from_form())
+            session["casino_spin"] = row["id"]
+        except TradeError as e:
+            flash(str(e), "error")
+    return redirect(url_for("casino_page") + "#slots")
+
+
+@app.post("/casino/blackjack/deal")
+@login_required
+def casino_blackjack_deal():
+    if not _casino_rate_limited():
+        try:
+            row = start_blackjack(get_db(), g.user["id"], _casino_bet_from_form())
+            session["casino_hand"] = row["id"]
+        except TradeError as e:
+            flash(str(e), "error")
+    return redirect(url_for("casino_page") + "#blackjack")
+
+
+@app.post("/casino/blackjack/<action>")
+@login_required
+def casino_blackjack_move(action):
+    try:
+        row = blackjack_action(get_db(), g.user["id"], action)
+        session["casino_hand"] = row["id"]
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("casino_page") + "#blackjack")
 
 
 @app.post("/admin/lottery/draw")
@@ -7401,7 +7658,7 @@ def delete_account(db, user_id):
         for r in db.execute("SELECT DISTINCT market_id FROM trades WHERE user_id = ? ORDER BY market_id",
                             (user_id,)).fetchall():
             reversed_total += refund_user_in_market(db, user_id, r["market_id"], "Refund (account deleted)")
-        for table in ("line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
+        for table in ("casino_games", "line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
                       "activity", "comment_mutes", "trade_bans", "proposals"):
             db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM market_entries WHERE creator_id = ?", (user_id,))
@@ -7623,6 +7880,25 @@ def admin_winter_theme():
     log_audit("site.winter_theme", "site", "winter_theme", "Winter theme", f"Turned {new_val}")
     flash(f"Winter seasonal theme turned {new_val} site-wide.", "success")
     return redirect(url_for("admin") + "#seasonal-theme")
+
+
+def casino_enabled(db):
+    """The casino is on unless an admin turned it off (or MAMS_CASINO=0)."""
+    if os.environ.get("MAMS_CASINO", "").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return get_setting(db, "casino") != "off"
+
+
+@app.post("/admin/casino")
+@admin_required
+def admin_casino():
+    db = get_db()
+    new_val = "off" if casino_enabled(db) else "on"
+    set_setting(db, "casino", new_val)
+    log_audit("site.casino", "site", "casino", "Casino", f"Turned {new_val}")
+    flash(f"Casino turned {new_val}." + (" Any blackjack hand already dealt can still be finished." if new_val == "off" else ""),
+          "success")
+    return redirect(url_for("admin") + "#casino")
 
 
 @app.post("/admin/announcement")

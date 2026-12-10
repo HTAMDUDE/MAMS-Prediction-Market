@@ -110,6 +110,16 @@
   </form>
 </div>
 
+<div class="card" id="casino">
+  <h2>Casino</h2>
+  <p class="muted small">Slots and blackjack are currently <b>{{ 'open' if casino_on else 'closed' }}</b>. Closing the
+    casino stops new games and hides it from the menu; anyone mid-hand can still finish.</p>
+  <form method="post" action="{{ url_for('admin_casino') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn btn-small {{ 'btn-ghost' if casino_on else '' }}">{{ 'Close the casino' if casino_on else 'Open the casino' }}</button>
+  </form>
+</div>
+
 <div class="card" id="announcement">
   <h2>Site announcement</h2>
   <p class="muted small">Shown to everyone under the top bar (up to 300 characters). People see a new one on their next page load.</p>

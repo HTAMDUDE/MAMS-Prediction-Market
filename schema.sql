@@ -430,3 +430,19 @@ CREATE INDEX IF NOT EXISTS idx_line_bets_user ON line_bets(user_id, status);
 
 
 
+-- Casino games (slots and blackjack). A blackjack hand stays 'open' while it's being played; its state (the shuffled
+-- shoe and both hands) never leaves the server.
+CREATE TABLE IF NOT EXISTS casino_games (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    game        TEXT NOT NULL,                     -- slots | blackjack
+    bet         REAL NOT NULL,                     -- total amount bet (doubled blackjack hands count both halves)
+    payout      REAL NOT NULL DEFAULT 0,           -- total paid back, including the bet
+    status      TEXT NOT NULL DEFAULT 'done',      -- open | done
+    result      TEXT NOT NULL DEFAULT '',          -- slots: win | lose; blackjack: blackjack | win | push | lose
+    state       TEXT NOT NULL DEFAULT '{}',        -- JSON: slots reels, or the blackjack shoe and hands
+    created_at  TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_casino_games_user ON casino_games(user_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_casino_one_open_hand ON casino_games(user_id) WHERE status = 'open';

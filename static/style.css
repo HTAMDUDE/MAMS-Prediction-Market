@@ -1272,3 +1272,41 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 .lottery-last-top { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; }
 .lottery-banner { background: var(--yes-tint); border-bottom-color: var(--yes); }
 .lottery-banner .ann-tag { background: var(--yes); color: #fff; }
+
+/* ---------------------------------------------------------------- casino */
+.casino-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.casino-grid > .card { margin: 0; }
+.casino-bet { margin-top: 14px; }
+.casino-rules { margin-top: 14px; }
+.casino-rules summary { cursor: pointer; font-weight: 650; font-size: .9rem; }
+.casino-rules ul { padding-left: 18px; margin: 8px 0 0; }
+.casino-rules .table td { padding: 6px 4px; }
+.slot-window {
+  display: flex; justify-content: center; gap: 10px; padding: 18px 12px; border-radius: 14px;
+  background: var(--surface-2); border: 1.5px solid var(--line-strong);
+}
+.slot-window.slot-win { border-color: var(--gold); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 25%, transparent); }
+.slot-reel {
+  display: inline-flex; align-items: center; justify-content: center; width: 72px; height: 72px; font-size: 2.6rem;
+  border-radius: 12px; background: var(--surface); border: 1px solid var(--line);
+}
+.slot-reel.spin { animation: slot-drop .5s cubic-bezier(.2, .9, .3, 1.2) both; animation-delay: calc(var(--i) * .15s); }
+@keyframes slot-drop { from { transform: translateY(-40%); opacity: 0; } to { transform: none; opacity: 1; } }
+.slot-result, .bj-result { text-align: center; font-weight: 650; margin: 12px 0 0; }
+.bj-table { display: flex; flex-direction: column; gap: 14px; padding: 14px; border-radius: 14px;
+  background: color-mix(in srgb, var(--yes) 10%, var(--surface-2)); border: 1px solid var(--line); }
+.bj-row { display: flex; flex-direction: column; gap: 6px; }
+.bj-cards { display: flex; flex-wrap: wrap; gap: 8px; }
+.playing-card {
+  display: inline-flex; flex-direction: column; align-items: center; justify-content: center; width: 50px; height: 70px;
+  border-radius: 8px; background: #fff; color: #111; border: 1px solid #c9ced6; font-weight: 800; font-size: 1.15rem;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .12); animation: card-in .25s ease-out both;
+}
+.playing-card small { font-size: 1rem; line-height: 1; }
+.playing-card.red { color: #c81e1e; }
+.playing-card.back { background: repeating-linear-gradient(45deg, var(--brand), var(--brand) 5px, color-mix(in srgb, var(--brand) 70%, #fff) 5px, color-mix(in srgb, var(--brand) 70%, #fff) 10px); border-color: var(--brand); }
+@keyframes card-in { from { transform: translateY(-8px); opacity: 0; } to { transform: none; opacity: 1; } }
+.bj-moves { margin-top: 14px; }
+.bj-moves form, .bj-moves .btn { flex: 1; }
+.kind-casino, .kind-lottery { background: var(--gold-tint); color: color-mix(in srgb, var(--gold) 70%, var(--ink)); }
+@media (prefers-reduced-motion: reduce) { .slot-reel.spin, .playing-card { animation: none; } }

@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% block title %}Casino · MAMS Prediction Market{% endblock %}
+{% macro bet_form(action, label, btn_class, disabled=false) %}
+  <form method="post" action="{{ action }}" class="stack casino-bet">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="field">
+      <span>Bet (Ⓜ{{ CASINO_MIN_BET|int }}–{{ CASINO_MAX_BET|int }})</span>
+      <div class="amount-box">
+        <span class="prefix" aria-hidden="true">Ⓜ</span>
+        <input type="number" name="bet" min="{{ CASINO_MIN_BET }}" max="{{ CASINO_MAX_BET }}" step="0.01" value="10"
+               inputmode="decimal" required aria-label="Bet amount" {{ 'disabled' if disabled }}>
+      </div>
+    </div>
+    <button class="btn btn-block btn-lg {{ btn_class }}" {{ 'disabled' if disabled }}>{{ label }}</button>
+  </form>
+{% endmacro %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Casino</h1>
+    <p class="muted">Slots and blackjack for {{ CURRENCY }}. The house has a small edge, so over time you'll lose a
+      little more than you win. Bets come from your own cash, never from loans.</p>
+  </div>
+  <a class="btn btn-small btn-ghost" href="{{ url_for('balance_history') }}">Balance history →</a>
+</div>
+
+{% set closed = not casino_on %}
+{% if closed %}
+  <div class="card"><p class="muted" style="margin: 0;"><b>The casino is closed right now.</b>
+    {% if hand and not hand.done %}You can still finish the hand you're playing.{% endif %}</p></div>
+{% endif %}
+{% if user and overdue_message %}
+  <div class="card"><p class="muted" style="margin: 0;">{{ overdue_message }}</p></div>
+{% endif %}
+
+<div class="casino-grid">
+  <div class="card" id="slots">
+    <h2>Slots</h2>
+    <div class="slot-window {{ 'slot-win' if last_slots and last_slots.payout }}" aria-live="polite">
+      {% if last_slots %}
+        {% for s in last_slots.symbols %}<span class="slot-reel spin" style="--i: {{ loop.index0 }}">{{ s }}</span>{% endfor %}
+      {% else %}
+        <span class="slot-reel">❔</span><span class="slot-reel">❔</span><span class="slot-reel">❔</span>
+      {% endif %}
+    </div>
+    {% if last_slots %}
+      <p class="slot-result {{ 'up' if last_slots.payout > last_slots.bet else ('down' if not last_slots.payout else '') }}">
+        {% if last_slots.payout %}Won Ⓜ{{ last_slots.payout|money }} ({{ last_slots.mult }}× your Ⓜ{{ last_slots.bet|money }} bet)
+        {% else %}No win. You lost Ⓜ{{ last_slots.bet|money }}.{% endif %}
+      </p>
+    {% endif %}
+    {% if user %}
+      {{ bet_form(url_for('casino_slots'), 'Spin', 'btn-gold', closed or overdue_message) }}
+    {% else %}
+      <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
+    {% endif %}
+    <details class="casino-rules">
+      <summary>Paytable</summary>
+      <table class="table">
+        {% for combo, mult in paytable %}<tr><td>{{ combo }}</td><td class="num">{{ mult }}×</td></tr>{% endfor %}
+        <tr><td>Any two {{ cherry_emoji }}</td><td class="num">{{ two_cherries }}×</td></tr>
+        <tr><td>{{ cherry_emoji }} on the first reel</td><td class="num">Bet back</td></tr>
+      </table>
+      <p class="muted small">Payouts include your bet. Over time the machine pays back about 96% of what's bet.</p>
+    </details>
+  </div>
+
+  <div class="card" id="blackjack">
+    <div class="card-head">
+      <h2>Blackjack</h2>
+      {% if hand %}<span class="muted small">Bet Ⓜ{{ hand.bet|money }}{% if hand.doubled %} (doubled){% endif %}</span>{% endif %}
+    </div>
+    {% if hand %}
+      <div class="bj-table">
+        <div class="bj-row">
+          <span class="muted small">Dealer · {% if hand.dealer_hidden %}showing {% endif %}{{ hand.dealer_total }}</span>
+          <div class="bj-cards">
+            {% for c in hand.dealer %}<span class="playing-card {{ 'red' if c.red }}">{{ c.rank }}<small>{{ c.suit }}</small></span>{% endfor %}
+            {% if hand.dealer_hidden %}<span class="playing-card back" aria-label="Face-down card"></span>{% endif %}
+          </div>
+        </div>
+        <div class="bj-row">
+          <span class="muted small">You · {{ hand.player_total }}</span>
+          <div class="bj-cards">
+            {% for c in hand.player %}<span class="playing-card {{ 'red' if c.red }}">{{ c.rank }}<small>{{ c.suit }}</small></span>{% endfor %}
+          </div>
+        </div>
+      </div>
+      {% if hand.done %}
+        <p class="bj-result {{ 'up' if hand.payout > hand.bet else ('down' if hand.payout < hand.bet else '') }}" aria-live="polite">
+          <b>{{ hand.result_text }}</b>
+          {% if hand.payout > hand.bet %}· won Ⓜ{{ (hand.payout - hand.bet)|money }}
+          {% elif hand.payout == hand.bet %}· your Ⓜ{{ hand.bet|money }} is back
+          {% else %}· lost Ⓜ{{ hand.bet|money }}{% endif %}
+        </p>
+      {% else %}
+        <div class="row-actions bj-moves">
+          {% for move, label, cls in [('hit', 'Hit', 'btn-buy'), ('stand', 'Stand', 'btn-sell'), ('double', 'Double', 'btn-ghost')] %}
+            {% if move != 'double' or hand.can_double %}
+            <form method="post" action="{{ url_for('casino_blackjack_move', action=move) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn {{ cls }}">{{ label }}{% if move == 'double' %} (+Ⓜ{{ hand.bet|money }}){% endif %}</button>
+            </form>
+            {% endif %}
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endif %}
+    {% if user %}
+      {% if not hand or hand.done %}
+        {{ bet_form(url_for('casino_blackjack_deal'), 'Deal', 'btn-brand', closed or overdue_message) }}
+      {% endif %}
+    {% else %}
+      <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
+    {% endif %}
+    <details class="casino-rules">
+      <summary>Rules</summary>
+      <ul class="muted small">
+        <li>Get closer to 21 than the dealer without going over. Face cards are 10, aces are 1 or 11.</li>
+        <li>Blackjack (an ace and a 10-value card) pays 3 to 2. Other wins pay 1 to 1, and ties give your bet back.</li>
+        <li>The dealer draws until reaching 17 or more, and checks for blackjack before you play.</li>
+        <li>You can double your bet on your first two cards to get exactly one more card. No splitting or insurance.</li>
+        <li>Six decks, shuffled fresh for every hand. A hand you leave unfinished waits for you and counts at its bet on the leaderboard.</li>
+      </ul>
+    </details>
+  </div>
+</div>
+
+{% if user and totals and totals.n %}
+<div class="card">
+  <div class="card-head">
+    <h2>Your recent games</h2>
+    <span class="muted small">{{ totals.n }} played · net
+      <b class="{{ 'up' if totals.paid >= totals.bet else 'down' }}">{{ (totals.paid - totals.bet)|signed_money }}</b></span>
+  </div>
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Game</th><th>Result</th><th class="num">Bet</th><th class="num">Paid</th><th class="num">When</th></tr></thead>
+    <tbody>
+    {% for r in recent %}
+      <tr>
+        <td data-label="Game">{{ 'Slots' if r.game == 'slots' else 'Blackjack' }}</td>
+        <td data-label="Result">{{ {'blackjack': 'Blackjack', 'win': 'Win', 'push': 'Push', 'lose': 'Loss'}[r.result] or r.result }}</td>
+        <td class="num" data-label="Bet">Ⓜ{{ r.bet|money }}</td>
+        <td class="num {{ 'up' if r.payout > r.bet else ('down' if r.payout < r.bet else '') }}" data-label="Paid">Ⓜ{{ r.payout|money }}</td>
+        <td class="num muted small" data-label="When">{{ r.created_at|ago }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endif %}
+<p class="muted small">Gambling with real money can become a real problem. If playing here stops being fun, take a break.</p>
+{% endblock %}
