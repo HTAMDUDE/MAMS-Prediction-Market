@@ -911,8 +911,9 @@ def parse_moving_line_fields(f):
 
 
 def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
-    """Price a 50/50 Moving-Line bet (side: 'over' | 'under'). Locked line is the exact midpoint of the
-    move, so splitting a bet into small pieces gives no better line than placing it at once."""
+    """Price a 50/50 Moving-Line bet (side: 'over' | 'under'). The bet locks the current line, then moves it.
+    Because the next bet gets the moved line, one player holding Over and Under at once could lock a gap between
+    them that can't lose, so opposite_side_block() stops that."""
     if side not in ("over", "under"):
         raise TradeError("Pick Over or Under.")
     if not math.isfinite(stake) or stake > MAX_TRADE_VALUE:
@@ -925,7 +926,7 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
     lo, hi = m["line_min"], m["line_max"]
     delta = step * (stake / 100.0)
     new_line = clamp_line(cur + delta if side == "over" else cur - delta, lo, hi)
-    locked = clamp_line((cur + new_line) / 2.0, lo, hi)
+    locked = clamp_line(cur, lo, hi)
     shares = cents(stake * 2.0)
     late = late_fee(shares, 0.5, late_multiplier(m), buy=True)
     if balance is not None and stake + fee + late > balance + EPS:
@@ -2648,6 +2649,18 @@ def cancel_all_limit_orders(db, user_id):
     return cur.rowcount
 
 
+def opposite_side_block(db, user_id, market_id, side):
+    """Why this player can't bet `side` on a moving-line market: they hold an open bet on the other side. Bets lock
+    the current line and then move it, so Over at 80 (line now 90) plus Under at 90 would win both bets anywhere in
+    between and break even everywhere else, a bet that can't lose."""
+    other = "under" if side == "over" else "over"
+    if db.execute("SELECT 1 FROM line_bets WHERE user_id = ? AND market_id = ? AND side = ? AND status = 'open' LIMIT 1",
+                  (user_id, market_id, other)).fetchone():
+        return (f"You have an open {other.title()} bet on this market. Cash it out before betting {side.title()}: "
+                "holding both sides at different lines would be a bet that can't lose.")
+    return None
+
+
 def _apply_line_bet(db, m, outs, user, side, stake, via=""):
     """Execute one 50/50 Moving-Line bet inside an open DB transaction. Returns dict with bet_id and quote fields."""
     uid = user["id"]
@@ -2703,6 +2716,9 @@ def execute_line_bet(db, user_id, market_id, side, stake, worst_line=None):
         if market_state(m) != "open":
             raise TradeError("This market is no longer accepting bets.")
         block = trade_block_reason(db, user_id, market_id) or overdue_block(db, user_id)
+        if block:
+            raise TradeError(block)
+        block = opposite_side_block(db, user_id, market_id, side)
         if block:
             raise TradeError(block)
         outs = get_outcomes(db, market_id)
@@ -2816,6 +2832,8 @@ def _try_fill_line_limit_order(db, m, outs, order):
     if user is None:
         return None
     side = "over" if order["outcome_id"] == outs[0]["id"] else "under"
+    if opposite_side_block(db, uid, market_id, side):  # waits until they no longer hold the other side
+        return None
     target = round_tenth(order["target_line"])
     rem_cents = lmsr.to_cents(order["remaining"])
     if rem_cents < lmsr.to_cents(MIN_BET):
@@ -2934,6 +2952,9 @@ def place_line_limit_order(db, user_id, market_id, outcome_id, stake, target_lin
         if outcome_id not in ids:
             raise TradeError("Unknown outcome.")
         side_title = "Over" if outcome_id == outs[0]["id"] else "Under"
+        both = opposite_side_block(db, user_id, market_id, "over" if outcome_id == outs[0]["id"] else "under")
+        if both:
+            raise TradeError(both)
         cond = "or lower" if outcome_id == outs[0]["id"] else "or higher"
         tl_txt = ou_text(target_line, m["ou_unit"])
         now = now_str()

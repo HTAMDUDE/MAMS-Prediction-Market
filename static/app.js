@@ -318,24 +318,15 @@ function setupTradeForm(form) {
     });
   }
 
-  // Moving lines: show on the Over/Under buttons the line each side would lock at for the amount typed (the
-  // midpoint of the move the bet makes), so the number you click is the number you get. The server's quote,
-  // shown in the preview, is what counts; this uses the same formula.
+  // Moving lines: bets lock the current line, so the Over/Under buttons show it (and follow live updates).
   function updateLockLabels() {
     if (!isMovingLine) return;
-    const cur = curLine(), step = parseFloat(form.dataset.lineStep) || 0;
-    const lo = parseFloat(form.dataset.lineMin), hi = parseFloat(form.dataset.lineMax);
-    const clamp = x => Math.min(Number.isFinite(hi) ? hi : Infinity, Math.max(Number.isFinite(lo) ? lo : -Infinity, x));
-    const v = isBuy() && !isLimit() ? Math.max(0, parseFloat(valueInput.value) || 0) : 0;
-    const delta = step * v / 100;
-    const lock = sign => clamp((cur + clamp(cur + sign * delta)) / 2);
-    [1, -1].forEach((sign, i) => {
-      const text = fmtLine(lock(sign));
-      const radio = form.querySelectorAll('input[name=outcome_id]')[i];
-      const opt = radio && radio.parentElement.querySelector('[data-opt-price]');
+    const text = fmtLine(curLine());
+    form.querySelectorAll('input[name=outcome_id]').forEach(radio => {
+      const opt = radio.parentElement.querySelector('[data-opt-price]');
       if (opt) opt.textContent = text;
-      document.querySelectorAll(`[data-ml-lock="${i}"]`).forEach(el => { el.textContent = text; });
     });
+    document.querySelectorAll('[data-ml-lock]').forEach(el => { el.textContent = text; });
   }
 
   function updateLimitHint() {

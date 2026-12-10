@@ -73,7 +73,7 @@
         <div class="yesno-big">
           {% for o in b.outcomes %}
             {% if b.moving_line %}
-            {# the line this side would lock at for the amount typed (app.js); before that, the current line #}
+            {# bets lock the current line; app.js keeps this in step as the line moves #}
             <button type="button" class="price-btn lg {{ 'yes' if loop.first else 'no' }}" data-pick="{{ o.id }}">Bet {{ 'Over' if loop.first else 'Under' }} <b data-ml-lock="{{ loop.index0 }}">{{ b.moving_line.text }}</b></button>
             {% else %}
             <button type="button" class="price-btn lg {{ 'yes' if loop.first else 'no' }}" data-pick="{{ o.id }}">Buy {{ ('Over' if loop.first else 'Under') if b.ou else o.label }} <b data-live-text="btn-{{ o.id }}">{{ o.price|cents_label }}</b></button>
@@ -430,7 +430,7 @@
             <span class="info-icon" aria-hidden="true">i</span>
             <span class="info-pop" role="tooltip">
               {% if b.moving_line %}
-              <strong>Market bet:</strong> Executes right away at 50/50 and locks your midpoint line.<br><br>
+              <strong>Market bet:</strong> Executes right away at 50/50 and locks the current line; your bet then moves the line for the next person. You can't hold Over and Under at the same time.<br><br>
               <strong>Limit order:</strong> Sets a target line. Over limits trigger when the line drops to or below your target; Under limits trigger when the line rises to or above your target. Cash stays spendable until triggered.
               {% else %}
               <strong>Market order:</strong> Executes right away at the current market price.<br><br>
