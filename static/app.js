@@ -1103,7 +1103,7 @@ function setupBetBar() {
 
 // After a trade or the daily bonus the server leaves a note on <body>: tick the balance over from the old amount
 // and play a short burst — confetti for a buy, coins flying into the balance for a sale or the bonus.
-const SLOT_REVEAL_MS = 2700;  // when the last slot reel stops (see .slot-result.reveal in style.css)
+const SLOT_REVEAL_MS = 5100;  // when the last slot reel stops (see .slot-result.reveal in style.css)
 
 // start the reels moving as soon as Spin is pressed, while the result is fetched
 document.querySelectorAll('form[data-slot-form]').forEach(form => {

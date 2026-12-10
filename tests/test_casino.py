@@ -101,15 +101,15 @@ def test_bet_limits(env, bet):
     db.close()
 
 
-def test_cannot_gamble_borrowed_money(env):
+def test_borrowed_money_can_be_gambled(env):
     lender, uid = make_user("lender"), make_user("alice", balance=50.0)
     db = appmod.connect()
     db.execute("INSERT INTO loans (lender_id, borrower_id, principal, rate, days, owed, status, created_at) "
                "VALUES (?, ?, 40, 5, 7, 40, 'active', ?)", (lender, uid, appmod.now_str()))
     db.commit()
-    with pytest.raises(appmod.TradeError, match="borrowed"):
-        appmod.play_slots(db, uid, 20)  # only Ⓜ10 of the Ⓜ50 is really theirs
-    appmod.play_slots(db, uid, 10)
+    appmod.play_slots(db, uid, 50)  # Ⓜ40 of the Ⓜ50 is borrowed
+    with pytest.raises(appmod.TradeError, match="need"):
+        appmod.play_slots(db, uid, 1000)
     db.close()
 
 

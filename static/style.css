@@ -191,6 +191,8 @@ main.wrap { padding-top: 8px; padding-bottom: 48px; }
   transition: transform var(--t2) var(--spring);
 }
 .avatar:hover { transform: scale(1.06); }
+.user-menu summary.avatar { position: relative; }
+.avatar-badge { position: absolute; top: -4px; right: -6px; }
 .avatar.sm { width: 28px; height: 28px; font-size: .75rem; background: var(--surface-3); color: var(--ink-2); }
 .menu-pop {
   position: absolute; right: 0; top: calc(100% + 8px); min-width: 220px; padding: 6px; z-index: 40;
@@ -1296,19 +1298,19 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 }
 .slot-strip { display: flex; flex-direction: column; transform: translateY(calc(var(--n, 0) * var(--reel-h) * -1)); }
 .slot-strip > span { display: flex; align-items: center; justify-content: center; height: var(--reel-h); flex: none; font-size: 2.7rem; }
-/* each reel spins longer than the one before, so they stop one at a time, left to right, with a small bounce */
+/* the reels spin for 3-5 seconds and stop one at a time, left to right (3s, 4s, 5s), each with a small bounce */
 .slot-strip:not(.idle) {
-  animation: reel-spin calc(1.2s + var(--i) * .7s) cubic-bezier(.1, .55, .25, 1.08) both,
-             reel-blur calc(1.2s + var(--i) * .7s) ease-in both;
+  animation: reel-spin calc(3s + var(--i) * 1s) cubic-bezier(.32, .04, .28, 1.03) both,
+             reel-blur calc(3s + var(--i) * 1s) linear both;
 }
 @keyframes reel-spin { from { transform: translateY(0); } }
-@keyframes reel-blur { from { filter: blur(2.5px); } 80% { filter: blur(.5px); } to { filter: none; } }
+@keyframes reel-blur { from { filter: none; } 12% { filter: blur(2px); } 78% { filter: blur(1.5px); } 94%, to { filter: none; } }
 /* while the spin request is on its way */
 .slot-window.busy .slot-strip { animation: reel-wait .18s linear infinite; }
 @keyframes reel-wait { 0% { transform: translateY(-14px); filter: blur(2.5px); } 100% { transform: translateY(14px); filter: blur(2.5px); } }
 /* the result and the win glow appear when the last reel stops (keep in sync with SLOT_REVEAL_MS in app.js) */
-.slot-result.reveal { animation: reveal .35s 2.6s ease-out both; }
-.slot-window.slot-win { animation: slot-glow .5s 2.6s ease-out both; }
+.slot-result.reveal { animation: reveal .35s 5s ease-out both; }
+.slot-window.slot-win { animation: slot-glow .5s 5s ease-out both; }
 @keyframes reveal { from { opacity: 0; transform: translateY(6px); } }
 @keyframes slot-glow { to { border-color: var(--gold); box-shadow: 0 0 0 4px color-mix(in srgb, var(--gold) 30%, transparent); } }
 .slot-result, .bj-result { text-align: center; font-weight: 650; margin: 12px 0 0; }

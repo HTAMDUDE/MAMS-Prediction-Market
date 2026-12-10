@@ -57,12 +57,10 @@
       <a href="{{ url_for('leaderboard') }}" {% if request.endpoint == 'leaderboard' %}class="active" aria-current="page"{% endif %}>Leaderboard</a>
       <a href="{{ url_for('lottery') }}" {% if request.endpoint == 'lottery' %}class="active" aria-current="page"{% endif %}>Lottery</a>
       {% if casino_on %}<a href="{{ url_for('casino_page') }}" {% if request.endpoint == 'casino_page' %}class="active" aria-current="page"{% endif %}>Casino</a>{% endif %}
-      {# logged in, Activity and Propose live in the account menu so the top bar fits on one line #}
       {% if not user %}<a href="{{ url_for('activity') }}" {% if request.endpoint in ('activity', 'balance_history') %}class="active" aria-current="page"{% endif %}>Activity</a>{% endif %}
       {% if not user or request.endpoint == 'how_it_works' %}<a href="{{ url_for('how_it_works') }}" {% if request.endpoint == 'how_it_works' %}class="active" aria-current="page"{% endif %}>How it works</a>{% endif %}
+      {# Portfolio (also the Cash button), Loans, Activity and Propose are in the account menu #}
       {% if user %}
-        <a href="{{ url_for('portfolio') }}" {% if request.endpoint == 'portfolio' %}class="active" aria-current="page"{% endif %}>Portfolio</a>
-        <a href="{{ url_for('loans') }}" {% if request.endpoint in ('loans', 'my_credit', 'user_credit', 'loan_borrowers') %}class="active" aria-current="page"{% endif %}>Loans{% if loan_alerts %} <span class="badge" title="Loan offers for you or overdue loans">{{ loan_alerts }}</span>{% endif %}</a>
         {% if user.is_admin %}<a href="{{ url_for('admin') }}" {% if request.endpoint in ('admin', 'admin_review', 'admin_edit', 'admin_user', 'admin_log', 'admin_credit') %}class="active" aria-current="page"{% endif %}>Admin{% if pending_proposals %} <span class="badge" title="{{ pending_proposals }} proposal(s) waiting">{{ pending_proposals }}</span>{% endif %}</a>{% endif %}
       {% endif %}
 {% endmacro %}
@@ -93,14 +91,14 @@
           <span class="balance-label">Cash</span><span><span class="coin">Ⓜ</span><span data-balance-value>{{ user.balance|money }}</span></span>
         </a>
         <details class="user-menu desk-only">
-          <summary class="avatar" aria-label="Account menu for {{ user.username }}">{{ user.username[:1] }}</summary>
+          <summary class="avatar" aria-label="Account menu for {{ user.username }}{{ ' (loan alerts)' if loan_alerts }}">{{ user.username[:1] }}{% if loan_alerts %}<span class="badge avatar-badge" title="Loan offers for you or overdue loans">{{ loan_alerts }}</span>{% endif %}</summary>
           <div class="menu-pop">
             <div class="menu-who">Signed in as<strong>{{ user.username }}</strong></div>
             <a href="{{ url_for('portfolio') }}">{{ icon('portfolio') }}Portfolio</a>
             <a href="{{ url_for('balance_history') }}">{{ icon('history') }}Balance history</a>
             <a href="{{ url_for('activity') }}">{{ icon('activity') }}Activity</a>
             <a href="{{ url_for('propose') }}">{{ icon('propose') }}Propose a market</a>
-            <a href="{{ url_for('loans') }}">{{ icon('loans') }}Loans</a>
+            <a href="{{ url_for('loans') }}">{{ icon('loans') }}Loans{% if loan_alerts %} <span class="badge">{{ loan_alerts }}</span>{% endif %}</a>
             <a href="{{ url_for('account_email') }}">{{ icon('user') }}Profile</a>
             <button type="button" data-install hidden>{{ icon('install') }}Install app</button>
             <form method="post" action="{{ url_for('logout') }}">

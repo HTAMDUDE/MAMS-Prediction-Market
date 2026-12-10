@@ -127,7 +127,7 @@ LOTTERY_MAX_PER_USER = 100        # max tickets one player can buy in a single w
 LOTTERY_DRAW_WEEKDAY = 4          # Friday (Monday = 0)
 LOTTERY_DRAW_HOUR = 14            # 2:45 PM school time
 LOTTERY_DRAW_MINUTE = 45
-# Casino (slots and blackjack). Bets come only from a player's own cash, never from loans. Whatever a player loses
+# Casino (slots and blackjack). Players can bet anything up to their balance, borrowed money included. Whatever a player loses
 # on a game goes into the weekly lottery pot; winnings are paid by the house.
 CASINO_LIMITS = ((30, 60), (300, 3600))  # games started per user: 30 a minute, 300 an hour
 OWNER_USERNAME = os.environ.get("MAMS_OWNER", "Kaushik").strip()
@@ -5595,12 +5595,12 @@ def lottery_sell_bulk():
 # 'open' row in casino_games and its bet counts in net worth.
 
 def _casino_check_bet(db, user_id, bet, extra=False):
-    """Validate a casino bet against the limits and the player's own cash (inside the caller's transaction).
-    Returns the bet in cents. `extra` is for doubling down, which only needs the extra money to be the player's."""
+    """Validate a casino bet against the player's balance (inside the caller's transaction); borrowed money counts.
+    Returns the bet in cents. `extra` is for doubling down."""
     if not isinstance(bet, (int, float)) or not math.isfinite(bet):
         raise TradeError("Enter an amount to bet.")
     bet = cents(bet)
-    if bet < 0.01:  # no size limit: any amount of the player's own cash
+    if bet < 0.01:  # no size limit: anything up to the player's balance
         raise TradeError("Enter an amount to bet.")
     if db.execute("SELECT 1 FROM trade_bans WHERE user_id = ?", (user_id,)).fetchone():
         raise TradeError("An admin has turned off betting for your account.")
@@ -5608,12 +5608,7 @@ def _casino_check_bet(db, user_id, bet, extra=False):
     if block:
         raise TradeError(block)
     cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
-    owed = db.execute("SELECT COALESCE(SUM(owed), 0) FROM loans WHERE status = 'active' AND borrower_id = ?",
-                      (user_id,)).fetchone()[0]
-    own = max(0.0, cents(cash - owed))
-    if own + EPS < bet:
-        if own + EPS < cash:
-            raise TradeError(f"You can't gamble with borrowed money (you have Ⓜ{own:,.2f} of your own cash).")
+    if cash + EPS < bet:
         raise TradeError(f"You need Ⓜ{bet:,.2f} but have Ⓜ{cash:,.2f}.")
     return bet
 
@@ -5792,7 +5787,7 @@ def casino_page():
             if row:
                 reels = json.loads(row["state"])["reels"]
                 # reels stop one at a time, left to right: later reels scroll past more symbols
-                last_slots = {"strips": [casino.reel_strip(k, 16 + 7 * i) for i, k in enumerate(reels)], "bet": row["bet"],
+                last_slots = {"strips": [casino.reel_strip(k, 32 + 11 * i) for i, k in enumerate(reels)], "bet": row["bet"],
                               "payout": row["payout"], "mult": casino.slot_multiplier(reels)}
         for game_name in ("slots", "blackjack"):  # each bet box starts at what was bet last time
             row = db.execute("SELECT bet, state FROM casino_games WHERE user_id = ? AND game = ? ORDER BY id DESC "
@@ -5804,9 +5799,7 @@ def casino_page():
                             "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
         totals = db.execute("SELECT COUNT(*) AS n, COALESCE(SUM(bet), 0) AS bet, COALESCE(SUM(payout), 0) AS paid "
                             "FROM casino_games WHERE user_id = ? AND status = 'done'", (uid,)).fetchone()
-        owed = db.execute("SELECT COALESCE(SUM(owed), 0) FROM loans WHERE status = 'active' AND borrower_id = ?",
-                          (uid,)).fetchone()[0]
-        own_cash = max(0.0, cents(g.user["balance"] - owed))
+        own_cash = g.user["balance"]
     paytable = [(casino.slot_emoji(k) * 3, v[2]) for k, v in reversed(list(casino.SLOT_SYMBOLS.items()))]
     return render_template("casino.html", hand=hand, last_slots=last_slots, recent=recent, totals=totals,
                            own_cash=own_cash, last_bets=last_bets, paytable=paytable, two_cherries=casino.SLOT_TWO_CHERRIES,
