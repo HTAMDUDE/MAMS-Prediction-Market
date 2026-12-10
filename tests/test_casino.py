@@ -277,3 +277,18 @@ def test_bet_boxes_start_at_the_last_bet(env, monkeypatch):
     env.post("/casino/blackjack/double", data={"csrf_token": csrf(page)})  # a doubled hand still remembers 40
     html = env.get("/casino").get_data(as_text=True)
     assert 'value="12.5"' in html and 'value="40"' in html
+
+
+def test_in_page_spin_returns_json(env, monkeypatch):
+    make_user("alice")
+    login(env, "alice")
+    page = env.get("/casino")
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["bell", "bell", "bell"])
+    hdr = {"X-Requested-With": "fetch"}
+    res = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "10"}, headers=hdr).get_json()
+    assert res["ok"] and res["payout"] == 150.0 and res["balance_from"] == 1000.0 and res["balance"] == 1140.0
+    assert [strip[-2] for strip in res["strips"]] == ["🔔"] * 3  # each reel stops on the result
+    assert "Won Ⓜ150.00" in res["message"]
+    res = env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "5000"}, headers=hdr).get_json()
+    assert not res["ok"] and "need" in res["error"]
+    assert "Won" not in env.get("/casino").get_data(as_text=True)  # nothing left over to replay on the next load

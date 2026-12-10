@@ -1294,21 +1294,18 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
   content: ""; position: absolute; inset: 0; pointer-events: none;
   background: linear-gradient(180deg, rgba(0, 0, 0, .22), transparent 28%, transparent 72%, rgba(0, 0, 0, .22));
 }
-.slot-strip { display: flex; flex-direction: column; transform: translateY(calc(var(--n, 0) * var(--reel-h) * -1)); }
+.slot-strip { display: flex; flex-direction: column; transform: translateY(calc(var(--n, 0) * var(--reel-h) * -1)); will-change: transform; }
 .slot-strip > span { display: flex; align-items: center; justify-content: center; height: var(--reel-h); flex: none; font-size: 2.7rem; }
 /* the reels spin for 3-5 seconds and stop one at a time, left to right (3s, 4s, 5s), each with a small bounce */
-.slot-strip:not(.idle) {
-  animation: reel-spin calc(3s + var(--i) * 1s) cubic-bezier(.32, .04, .28, 1.03) both,
-             reel-blur calc(3s + var(--i) * 1s) linear both;
-}
+/* Only transform is animated (no blur), so the browser can run it smoothly on the graphics card. This CSS version is
+   for page loads; with JavaScript the spin runs in place (app.js) using the same timing. */
+.slot-strip.spin { animation: reel-spin calc(3s + var(--i) * 1s) cubic-bezier(.32, .04, .28, 1.03) both; }
 @keyframes reel-spin { from { transform: translateY(0); } }
-@keyframes reel-blur { from { filter: none; } 12% { filter: blur(2px); } 78% { filter: blur(1.5px); } 94%, to { filter: none; } }
-/* while the spin request is on its way */
-.slot-window.busy .slot-strip { animation: reel-wait .18s linear infinite; }
-@keyframes reel-wait { 0% { transform: translateY(-14px); filter: blur(2.5px); } 100% { transform: translateY(14px); filter: blur(2.5px); } }
 /* the result and the win glow appear when the last reel stops (keep in sync with SLOT_REVEAL_MS in app.js) */
 .slot-result.reveal { animation: reveal .35s 5s ease-out both; }
 .slot-window.slot-win { animation: slot-glow .5s 5s ease-out both; }
+.slot-window.slot-win-now { animation: slot-glow .5s ease-out both; }
+.slot-result:empty { display: none; }
 @keyframes reveal { from { opacity: 0; transform: translateY(6px); } }
 @keyframes slot-glow { to { border-color: var(--gold); box-shadow: 0 0 0 4px color-mix(in srgb, var(--gold) 30%, transparent); } }
 .slot-result, .bj-result { text-align: center; font-weight: 650; margin: 12px 0 0; }
@@ -1329,6 +1326,6 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 .bj-moves form, .bj-moves .btn { flex: 1; }
 .kind-casino, .kind-lottery { background: var(--gold-tint); color: color-mix(in srgb, var(--gold) 70%, var(--ink)); }
 @media (prefers-reduced-motion: reduce) {
-  .slot-strip, .slot-window.busy .slot-strip, .slot-result.reveal, .playing-card { animation: none !important; }
+  .slot-strip, .slot-result.reveal, .playing-card { animation: none !important; }
   .slot-window.slot-win { animation-delay: 0s; }
 }

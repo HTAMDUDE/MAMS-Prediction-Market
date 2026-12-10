@@ -1105,11 +1105,110 @@ function setupBetBar() {
 // and play a short burst — confetti for a buy, coins flying into the balance for a sale or the bonus.
 const SLOT_REVEAL_MS = 5100;  // when the last slot reel stops (see .slot-result.reveal in style.css)
 
-// start the reels moving as soon as Spin is pressed, while the result is fetched
+// A short burst of confetti from `origin` ({x, y} in the viewport).
+function confetti(origin, colors) {
+  const canvas = document.createElement('canvas');
+  canvas.className = 'fx-canvas';
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
+  document.body.append(canvas);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const parts = Array.from({ length: 110 }, () => {
+    const a = -Math.PI / 2 + (Math.random() - 0.5) * 1.9, s = 7 + Math.random() * 9;
+    return { x: origin.x, y: origin.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: Math.random() * Math.PI,
+             vr: (Math.random() - 0.5) * 0.35, w: 5 + Math.random() * 6, h: 3 + Math.random() * 5,
+             c: colors[Math.floor(Math.random() * colors.length)] || '#ac2b37', round: Math.random() < 0.25 };
+  });
+  const start = performance.now();
+  (function frame(now) {
+    const t = now - start;
+    ctx.clearRect(0, 0, innerWidth, innerHeight);
+    for (const p of parts) {
+      p.vy += 0.32; p.vx *= 0.985; p.vy *= 0.985; p.x += p.vx; p.y += p.vy; p.r += p.vr;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - Math.max(0, t - 1100) / 700);
+      ctx.translate(p.x, p.y); ctx.rotate(p.r); ctx.fillStyle = p.c;
+      if (p.round) { ctx.beginPath(); ctx.arc(0, 0, p.h / 1.4, 0, Math.PI * 2); ctx.fill(); }
+      else ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h * Math.abs(Math.cos(p.r * 2)) + 1);
+      ctx.restore();
+    }
+    if (t < 1800) requestAnimationFrame(frame); else canvas.remove();
+  })(start);
+}
+
+// Slots: spin in place without reloading the page. The result comes back as JSON, then each reel scrolls down its
+// strip and stops one at a time (3s, 4s, 5s), animating only transform so it stays smooth. Without JavaScript the
+// form posts normally and the page reloads with a CSS version of the same spin.
 document.querySelectorAll('form[data-slot-form]').forEach(form => {
-  form.addEventListener('submit', () => {
-    const win = document.querySelector('.slot-window');
-    if (win && !reducedMotion()) win.classList.add('busy');
+  const win = document.querySelector('.slot-window');
+  const resultEl = document.querySelector('[data-slot-result]');
+  const btn = form.querySelector('button');
+  const label = btn ? btn.textContent : '';
+  if (!win || !resultEl || !btn) return;
+  let spinning = false;
+
+  const setBalance = (from, to) => {
+    const bal = document.querySelector('.balance');
+    const valueEl = bal && bal.querySelector('[data-balance-value]');
+    if (!valueEl) return;
+    bal.dataset.balance = to;
+    tween(valueEl, from, to, 900, fmt);
+    bal.classList.remove('pulse-up', 'pulse-down'); void bal.offsetWidth;
+    if (from !== to) bal.classList.add(to > from ? 'pulse-up' : 'pulse-down');
+    const own = document.querySelector('[data-own-cash]');
+    if (own) own.textContent = fmt(to);
+  };
+
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (spinning) return;
+    spinning = true;
+    btn.disabled = true; btn.textContent = 'Spinning…';
+    let res;
+    try {
+      const r = await fetch(form.action, { method: 'POST', body: new FormData(form),
+                                           headers: { 'X-Requested-With': 'fetch', Accept: 'application/json' } });
+      res = await r.json();
+    } catch (err) {
+      res = { ok: false, error: 'Something went wrong. Reload the page and try again.' };
+    }
+    if (!res.ok) {
+      resultEl.className = 'slot-result down'; resultEl.textContent = res.error;
+      spinning = false; btn.disabled = false; btn.textContent = label;
+      return;
+    }
+    resultEl.className = 'slot-result'; resultEl.textContent = '';
+    win.classList.remove('slot-win', 'slot-win-now');
+
+    const reels = [...win.querySelectorAll('.slot-reel')];
+    const runs = reels.map((reel, i) => {
+      const strip = document.createElement('span');
+      strip.className = 'slot-strip'; strip.setAttribute('aria-hidden', 'true');
+      const symbols = res.strips[i].slice();
+      symbols[0] = reel.getAttribute('aria-label') || symbols[0];  // start from what's showing now: no jump
+      for (const sym of symbols) { const s = document.createElement('span'); s.textContent = sym; strip.append(s); }
+      reel.replaceChildren(strip);
+      reel.setAttribute('aria-label', symbols[symbols.length - 2]);
+      const h = strip.firstElementChild.getBoundingClientRect().height, stop = symbols.length - 2;  // one symbol
+      const end = `translateY(${-stop * h}px)`;
+      if (reducedMotion()) { strip.style.transform = end; return Promise.resolve(); }
+      strip.style.transform = 'translateY(0)';
+      return strip.animate([{ transform: 'translateY(0)' }, { transform: end }],
+                           { duration: 3000 + i * 1000, easing: 'cubic-bezier(.32, .04, .28, 1.03)', fill: 'forwards' })
+        .finished.then(() => { strip.style.transform = end; });
+    });
+    await Promise.all(runs);
+
+    resultEl.className = `slot-result ${res.tone}`; resultEl.textContent = res.message;
+    if (res.payout) win.classList.add('slot-win-now');
+    if (res.win && !reducedMotion()) {
+      const r = win.getBoundingClientRect(), css = getComputedStyle(document.documentElement);
+      confetti({ x: r.left + r.width / 2, y: r.top + r.height / 2 },
+               ['--gold', '--yes', '--brand', '--ink'].map(n => css.getPropertyValue(n).trim()));
+    }
+    setBalance(res.balance_from, res.balance);
+    spinning = false; btn.disabled = false; btn.textContent = label;
   });
 });
 
@@ -1160,37 +1259,6 @@ document.querySelectorAll('form[data-slot-form]').forEach(form => {
     else if (toast) { const t = toast.getBoundingClientRect(); from = { x: t.left + 30, y: t.top + t.height / 2, spread: 60 }; }
     else from = { x: window.innerWidth / 2, y: window.innerHeight / 2, spread: 80 };
     coins(from, target, c.kind === 'bonus' ? 12 : 8, tick);
-  }
-
-  function confetti(origin, colors) {
-    const canvas = document.createElement('canvas');
-    canvas.className = 'fx-canvas';
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
-    document.body.append(canvas);
-    const ctx = canvas.getContext('2d');
-    ctx.scale(dpr, dpr);
-    const parts = Array.from({ length: 110 }, () => {
-      const a = -Math.PI / 2 + (Math.random() - 0.5) * 1.9, s = 7 + Math.random() * 9;
-      return { x: origin.x, y: origin.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: Math.random() * Math.PI,
-               vr: (Math.random() - 0.5) * 0.35, w: 5 + Math.random() * 6, h: 3 + Math.random() * 5,
-               c: colors[Math.floor(Math.random() * colors.length)] || '#ac2b37', round: Math.random() < 0.25 };
-    });
-    const start = performance.now();
-    (function frame(now) {
-      const t = now - start;
-      ctx.clearRect(0, 0, innerWidth, innerHeight);
-      for (const p of parts) {
-        p.vy += 0.32; p.vx *= 0.985; p.vy *= 0.985; p.x += p.vx; p.y += p.vy; p.r += p.vr;
-        ctx.save();
-        ctx.globalAlpha = Math.max(0, 1 - Math.max(0, t - 1100) / 700);
-        ctx.translate(p.x, p.y); ctx.rotate(p.r); ctx.fillStyle = p.c;
-        if (p.round) { ctx.beginPath(); ctx.arc(0, 0, p.h / 1.4, 0, Math.PI * 2); ctx.fill(); }
-        else ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h * Math.abs(Math.cos(p.r * 2)) + 1);
-        ctx.restore();
-      }
-      if (t < 1800) requestAnimationFrame(frame); else canvas.remove();
-    })(start);
   }
 
   function coins(from, target, n, done) {

@@ -4,7 +4,7 @@
   <form method="post" action="{{ action }}" class="stack casino-bet" {{ 'data-slot-form' if slots }}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="field">
-      <span>Bet <em class="muted">(up to your Ⓜ{{ own_cash|money }})</em></span>
+      <span>Bet <em class="muted">(up to your Ⓜ<span data-own-cash>{{ own_cash|money }}</span>)</em></span>
       <div class="amount-box">
         <span class="prefix" aria-hidden="true">Ⓜ</span>
         <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last) }}"
@@ -40,7 +40,7 @@
     <div class="slot-window {{ 'slot-win' if last_slots and last_slots.payout }}" data-casino-fx>
       {% if last_slots %}
         {% for strip in last_slots.strips %}
-          <span class="slot-reel" aria-label="{{ strip[-2] }}"><span class="slot-strip" style="--n: {{ strip|length - 2 }}; --i: {{ loop.index0 }}" aria-hidden="true">
+          <span class="slot-reel" aria-label="{{ strip[-2] }}"><span class="slot-strip spin" style="--n: {{ strip|length - 2 }}; --i: {{ loop.index0 }}" aria-hidden="true">
             {%- for s in strip %}<span>{{ s }}</span>{% endfor -%}
           </span></span>
         {% endfor %}
@@ -48,12 +48,7 @@
         {% for _ in range(3) %}<span class="slot-reel"><span class="slot-strip idle"><span>❔</span></span></span>{% endfor %}
       {% endif %}
     </div>
-    {% if last_slots %}
-      <p class="slot-result reveal {{ 'up' if last_slots.payout > last_slots.bet else ('down' if not last_slots.payout else '') }}">
-        {% if last_slots.payout %}Won Ⓜ{{ last_slots.payout|money }} ({{ last_slots.mult }}× your Ⓜ{{ last_slots.bet|money }} bet)
-        {% else %}No win. You lost Ⓜ{{ last_slots.bet|money }}.{% endif %}
-      </p>
-    {% endif %}
+    <p class="slot-result {{ ('reveal ' ~ last_slots.tone) if last_slots }}" data-slot-result aria-live="polite">{{ last_slots.message if last_slots }}</p>
     {% if user %}
       {{ bet_form(url_for('casino_slots'), 'Spin', 'btn-gold', closed or overdue_message, last_bets.slots, true) }}
     {% else %}

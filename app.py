@@ -5752,11 +5752,30 @@ def blackjack_view(game):
     }
 
 
-def _casino_rate_limited():
+CASINO_TOO_FAST = "You're playing too fast. Take a break and try again in a minute."
+
+
+def _casino_rate_limited(quiet=False):
     if any(rate_limited(("casino", g.user["id"], window), limit, window) for limit, window in CASINO_LIMITS):
-        flash("You're playing too fast. Take a break and try again in a minute.", "error")
+        if not quiet:
+            flash(CASINO_TOO_FAST, "error")
         return True
     return False
+
+
+def slots_view(row):
+    """A finished spin as the page shows it: a strip of symbols per reel for the spin animation, stopping on the
+    result (second to last), and the message under the machine."""
+    reels = json.loads(row["state"])["reels"]
+    mult = casino.slot_multiplier(reels)
+    # later reels scroll past more symbols, so they stop one at a time, left to right
+    strips = [casino.reel_strip(k, 32 + 11 * i) for i, k in enumerate(reels)]
+    if row["payout"]:
+        message = f"Won Ⓜ{row['payout']:,.2f} ({mult}× your Ⓜ{row['bet']:,.2f} bet)"
+    else:
+        message = f"No win. You lost Ⓜ{row['bet']:,.2f}."
+    return {"strips": strips, "bet": row["bet"], "payout": row["payout"], "mult": mult, "message": message,
+            "tone": "up" if row["payout"] > row["bet"] else ("" if row["payout"] else "down")}
 
 
 def _casino_bet_from_form():
@@ -5785,10 +5804,7 @@ def casino_page():
             row = db.execute("SELECT * FROM casino_games WHERE id = ? AND user_id = ? AND game = 'slots'",
                              (slot_id, uid)).fetchone()
             if row:
-                reels = json.loads(row["state"])["reels"]
-                # reels stop one at a time, left to right: later reels scroll past more symbols
-                last_slots = {"strips": [casino.reel_strip(k, 32 + 11 * i) for i, k in enumerate(reels)], "bet": row["bet"],
-                              "payout": row["payout"], "mult": casino.slot_multiplier(reels)}
+                last_slots = slots_view(row)
         for game_name in ("slots", "blackjack"):  # each bet box starts at what was bet last time
             row = db.execute("SELECT bet, state FROM casino_games WHERE user_id = ? AND game = ? ORDER BY id DESC "
                              "LIMIT 1", (uid, game_name)).fetchone()
@@ -5810,15 +5826,25 @@ def casino_page():
 @app.post("/casino/slots")
 @login_required
 def casino_slots():
-    if not _casino_rate_limited():
-        try:
-            before = g.user["balance"]
-            row = play_slots(get_db(), g.user["id"], _casino_bet_from_form())
-            session["casino_spin"] = row["id"]
-            # the top bar keeps the old balance until the last reel stops (see SLOT_REVEAL_MS in app.js)
-            session["celebrate"] = {"kind": "casino", "from": before, "delay": "slots", "win": row["payout"] > row["bet"]}
-        except TradeError as e:
-            flash(str(e), "error")
+    # The page's script spins in place (asks for JSON, no reload); without it the form posts and the page reloads.
+    wants_json = request.headers.get("X-Requested-With") == "fetch"
+    if _casino_rate_limited(quiet=wants_json):
+        return jsonify(ok=False, error=CASINO_TOO_FAST) if wants_json else redirect(url_for("casino_page") + "#slots")
+    db = get_db()
+    try:
+        before = g.user["balance"]
+        row = play_slots(db, g.user["id"], _casino_bet_from_form())
+    except TradeError as e:
+        if wants_json:
+            return jsonify(ok=False, error=str(e))
+        flash(str(e), "error")
+        return redirect(url_for("casino_page") + "#slots")
+    if wants_json:
+        after = db.execute("SELECT balance FROM users WHERE id = ?", (g.user["id"],)).fetchone()["balance"]
+        return jsonify(ok=True, balance_from=before, balance=after, win=row["payout"] > row["bet"], **slots_view(row))
+    session["casino_spin"] = row["id"]
+    # the top bar keeps the old balance until the last reel stops (see SLOT_REVEAL_MS in app.js)
+    session["celebrate"] = {"kind": "casino", "from": before, "delay": "slots", "win": row["payout"] > row["bet"]}
     return redirect(url_for("casino_page") + "#slots")
 
 
