@@ -450,3 +450,44 @@ def test_one_account_cannot_hold_both_sides(env):
         appmod.cashout_line_bet(db, alice, b["id"])
     appmod.execute_line_bet(db, alice, mid, "under", 100.0)
     db.close()
+
+
+def test_pages_are_gzipped_and_live_polls_skip_unchanged_pages(env):
+    import gzip
+    make_user("trader", 1000.0)
+    bob = make_user("bob", 1000.0)
+    mid = make_ml_market(line=80.0)
+    login(env, "trader")
+    gz = {"Accept-Encoding": "gzip"}
+    r = env.get(f"/market/{mid}", headers=gz)
+    assert r.headers["Content-Encoding"] == "gzip"
+    assert "Accept-Encoding" in r.headers["Vary"]
+    version = r.headers["X-Live-Version"]
+    assert f'data-live-version="{version}"' in gzip.decompress(r.data).decode()
+    assert "Content-Encoding" not in env.get(f"/market/{mid}").headers  # clients that can't take gzip get plain
+
+    live = {"X-Live": "1", "X-Live-Version": version}
+    r = env.get(f"/market/{mid}", headers=live)
+    assert r.status_code == 204 and r.data == b""
+    db = appmod.connect()
+    appmod.execute_line_bet(db, bob, mid, "over", 10.0)
+    db.close()
+    r = env.get(f"/market/{mid}", headers=live)
+    assert r.status_code == 200 and r.headers["X-Live-Version"] != version
+
+    r = env.get(f"/static/app.js?v={appmod.ASSET_VERSION}", headers=gz)
+    assert r.headers["Content-Encoding"] == "gzip" and "immutable" in r.headers["Cache-Control"]
+    assert gzip.decompress(r.data) == open(os.path.join(appmod.BASE_DIR, "static", "app.js"), "rb").read()
+    r.close()
+
+
+def test_portfolio_only_values_the_viewer(env):
+    alice = make_user("alice", 1000.0)
+    bob = make_user("bob", 1000.0)
+    mid = make_ml_market(line=80.0)
+    db = appmod.connect()
+    appmod.execute_line_bet(db, alice, mid, "over", 100.0)
+    appmod.execute_line_bet(db, bob, mid, "under", 50.0)
+    everyone = appmod.open_book_values(db)
+    assert appmod.open_book_values(db, alice) == {alice: everyone[alice]}
+    db.close()

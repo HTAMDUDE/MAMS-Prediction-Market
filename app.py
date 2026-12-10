@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 import email.utils
+import gzip
 from email.message import EmailMessage
 from functools import wraps
 import urllib.error
@@ -1361,7 +1362,41 @@ def bundle_many(db, market_rows):
     ]
 
 
+TREND_TTL = 60  # seconds a market's sparkline is reused while it gets no new price snapshot
+_trend_cache = {}  # (DB_PATH, market_id, points) -> (newest snapshot id, time cached, trend)
+_trend_lock = threading.Lock()
+
+
 def price_trends(db, market_ids, points=32):
+    """_price_trends(), reusing each market's result until it gets a new price snapshot (or TREND_TTL passes, as
+    the 24-hour change slides with the clock). The markets list would otherwise read every snapshot ever taken."""
+    market_ids = list(market_ids)
+    if not market_ids:
+        return {}
+    newest = dict(db.execute(f"SELECT market_id, MAX(id) FROM price_history WHERE market_id IN "
+                             f"({','.join('?' * len(market_ids))}) GROUP BY market_id", market_ids).fetchall())
+    out, stale, now = {}, [], time.time()
+    with _trend_lock:
+        for mid in market_ids:
+            if mid not in newest:
+                continue
+            hit = _trend_cache.get((DB_PATH, mid, points))
+            if hit and hit[0] == newest[mid] and now - hit[1] < TREND_TTL:
+                out[mid] = hit[2]
+            else:
+                stale.append(mid)
+    if stale:
+        fresh = _price_trends(db, stale, points)
+        with _trend_lock:
+            if len(_trend_cache) > 5000:
+                _trend_cache.clear()
+            for mid, trend in fresh.items():
+                _trend_cache[(DB_PATH, mid, points)] = (newest[mid], now, trend)
+        out.update(fresh)
+    return out
+
+
+def _price_trends(db, market_ids, points=32):
     """Per market id: `spark`, a downsampled list of price snapshots (each a list with one price per outcome) for
     sparklines, and `delta`, each outcome's change since the last snapshot at least 24 hours old (or since the
     first snapshot when the market is younger than that). Times are school wall-clock strings, like now_str().
@@ -1421,9 +1456,25 @@ def snapshot_prices(db, market_id, b):
                (market_id, json.dumps([round(p, 5) for p in ps]), now_str()))
 
 
-def open_book_values(db):
+def open_book_values(db, user_id=None):
     """{user_id: {market_id: cash-out value}} for every unresolved market. Each value is what the user's
-    whole holding in that market would sell for right now, so buying can't inflate it."""
+    whole holding in that market would sell for right now, so buying can't inflate it. With user_id, only that
+    player is valued (fast, for their own pages); without it the result is cached like net_worths()."""
+    if user_id is None:
+        version = _book_version(db)
+        with _net_worth_lock:
+            hit = _net_worth_cache.get("books")
+            if hit and hit[0] == version and time.time() - hit[1] < NET_WORTH_TTL:
+                return {u: dict(v) for u, v in hit[2].items()}
+        books = _open_book_values(db, None)
+        with _net_worth_lock:
+            _net_worth_cache["books"] = (version, time.time(), books)
+        return {u: dict(v) for u, v in books.items()}
+    return _open_book_values(db, user_id)
+
+
+def _open_book_values(db, user_id):
+    mine, args = ("", ()) if user_id is None else (" AND p.user_id = ?", (user_id,))
     open_rows = db.execute(
         "SELECT id, b, ou_line, line_step, line_min, line_max, closes_at FROM markets WHERE status = 'open'"
     ).fetchall()
@@ -1444,7 +1495,7 @@ def open_book_values(db):
             markets[m["id"]] = (m["b"], [o["shares"] for o in outs], {o["id"]: i for i, o in enumerate(outs)})
         holdings = {}  # (user_id, market_id) -> effective share vector (for_j + sum_{k!=j} against_k)
         for p in db.execute("SELECT p.user_id, p.outcome_id, p.side, p.shares, o.market_id FROM positions p "
-                            "JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0"):
+                            "JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0" + mine, args):
             if p["market_id"] in markets:
                 b, q, index = markets[p["market_id"]]
                 vec = holdings.setdefault((p["user_id"], p["market_id"]), [0.0] * len(q))
@@ -1463,7 +1514,8 @@ def open_book_values(db):
         ph = ",".join("?" * len(mids))
         groups = {}
         for bet in db.execute(f"SELECT user_id, market_id, side, stake, locked_line FROM line_bets "
-                              f"WHERE status = 'open' AND market_id IN ({ph})", mids):
+                              f"WHERE status = 'open' AND market_id IN ({ph})" + mine.replace("p.", ""),
+                              mids + list(args)):
             groups.setdefault((bet["user_id"], bet["market_id"]), []).append(bet)
         for (uid, mid), bets in groups.items():
             result.setdefault(uid, {})[mid] = liquidate_line_bets(ml_markets[mid], bets)
@@ -1475,10 +1527,9 @@ _net_worth_cache = {}
 _net_worth_lock = threading.Lock()
 
 
-def net_worths(db):
-    """Every player's net worth. Valuing every open bet is the slowest thing the site does, so the result is reused
-    until something that affects it changes (checked with a few cheap aggregates) or NET_WORTH_TTL passes."""
-    version = (DB_PATH,) + tuple(db.execute(
+def _book_version(db):
+    """A few cheap aggregates that change whenever any trade, balance, loan or open bet does."""
+    return (DB_PATH,) + tuple(db.execute(
         "SELECT (SELECT MAX(id) FROM trades), (SELECT MAX(id) FROM activity), "
         "(SELECT COUNT(*) FROM users), (SELECT ROUND(SUM(balance), 2) FROM users), "
         "(SELECT COUNT(*) FROM loans), (SELECT ROUND(SUM(owed + principal), 2) FROM loans "
@@ -1486,6 +1537,12 @@ def net_worths(db):
         "(SELECT COUNT(*) FROM lottery_tickets WHERE status = 'open'), "
         "(SELECT COUNT(*) FROM line_bets WHERE status = 'open'), "
         "(SELECT COUNT(*) FROM casino_games WHERE status = 'open')").fetchone())
+
+
+def net_worths(db):
+    """Every player's net worth. Valuing every open bet is the slowest thing the site does, so the result is reused
+    until something that affects it changes (checked with a few cheap aggregates) or NET_WORTH_TTL passes."""
+    version = _book_version(db)
     with _net_worth_lock:
         hit = _net_worth_cache.get("v")
         if hit and hit[0] == version and time.time() - hit[1] < NET_WORTH_TTL:
@@ -3813,6 +3870,48 @@ def security_headers(resp):
     return resp
 
 
+COMPRESSIBLE = {"text/html", "text/css", "text/javascript", "application/javascript", "application/json",
+                "application/manifest+json", "image/svg+xml", "text/plain"}
+_gzipped_static = {}  # (path, etag) -> gzipped bytes; static files only change on a deploy
+
+
+@app.after_request
+def compress_and_cache(resp):
+    """Gzip text responses (pages shrink to about a sixth, which matters on school wifi and phones) and let browsers
+    keep versioned static files for a year: their URL changes with every deploy (asset())."""
+    if request.endpoint == "static" and request.args.get("v") == ASSET_VERSION and resp.status_code in (200, 304):
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    if resp.mimetype not in COMPRESSIBLE:
+        return resp
+    resp.vary.add("Accept-Encoding")
+    if (resp.status_code != 200 or "Content-Encoding" in resp.headers or request.method == "HEAD"
+            or "gzip" not in request.headers.get("Accept-Encoding", "").lower()):
+        return resp
+    if resp.direct_passthrough or resp.is_streamed:
+        if request.endpoint != "static":
+            return resp  # a streamed download: leave it alone
+        key = (request.path, resp.headers.get("ETag"))
+        data = _gzipped_static.get(key)
+        resp.direct_passthrough = False
+        if data is None:
+            data = gzip.compress(resp.get_data(), compresslevel=9)
+            if len(_gzipped_static) < 200:
+                _gzipped_static[key] = data
+        else:
+            resp.close()
+    else:
+        body = resp.get_data()
+        if len(body) < 1024:
+            return resp
+        data = gzip.compress(body, compresslevel=6)
+    resp.set_data(data)
+    resp.headers["Content-Encoding"] = "gzip"
+    etag = resp.headers.get("ETag")
+    if etag and not etag.startswith("W/"):
+        resp.headers["ETag"] = "W/" + etag  # the gzipped bytes differ from the plain file's
+    return resp
+
+
 # ---------------------------------------------------------------- installable app (PWA)
 
 def _asset_version():
@@ -4458,12 +4557,30 @@ def index():
                            default_view=(status == "open" and not cat))
 
 
+def market_live_version(db, m):
+    """A short fingerprint of everything the market page refreshes live. Every bet, sale, cash-out and limit-order
+    fill writes a trade row, so the newest trade id plus the market row (line, status, edits) and the viewer's
+    balance cover it. The page polls with it and gets an empty 204 while nothing has changed."""
+    uid = g.user["id"] if g.get("user") else None
+    row = db.execute(
+        "SELECT (SELECT MAX(id) FROM trades WHERE market_id = ?), (SELECT MAX(id) FROM price_history WHERE market_id = ?), "
+        "(SELECT balance FROM users WHERE id = ?), "
+        "(SELECT COUNT(*) || ':' || COALESCE(SUM(remaining), 0) FROM limit_orders WHERE market_id = ? AND user_id = ? "
+        "AND status = 'open')", (m["id"], m["id"], uid, m["id"], uid)).fetchone()
+    raw = json.dumps([list(m), list(row), uid], default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 @app.route("/market/<int:mid>")
 def market(mid):
     db = get_db()
     m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
     if m is None:
         abort(404)
+    g.live_version = market_live_version(db, m)
+    if request.headers.get("X-Live") and request.headers.get("X-Live-Version") == g.live_version:
+        # the page's own 5-second refresh, and nothing has changed: skip building the page
+        return "", 204, {"X-Live-Version": g.live_version, "Cache-Control": "no-store"}
     b = bundle(db, m)
     trend = price_trends(db, [mid]).get(mid) if b["state"] not in ("resolved", "cancelled") else None
     history = [{"t": r["created_at"], "p": json.loads(r["prices"])}
@@ -4610,7 +4727,7 @@ def market(mid):
         # No ticket count here: how many of the 336 tickets are sold is exactly the chance of a jackpot, which
         # would give away this market's answer.
         lottery_info = {"draw": ld, "code": format_lottery_code(ld["winning_code"]) if ld["winning_code"] else ""}
-    return render_template("market.html", b=b, history=history, trades=trades, comments=comments,
+    resp = make_response(render_template("market.html", b=b, history=history, trades=trades, comments=comments,
                            trend=trend, pick=pick if pick in {o["id"] for o in b["outcomes"]} else None,
                            my_positions=my_positions, my_limit_orders=my_limit_orders, block_reason=block_reason,
                            my_line_bets=my_line_bets, all_line_bets=all_line_bets,
@@ -4622,7 +4739,9 @@ def market(mid):
                            commenting_off=commenting_off, comments_off_text=COMMENTS_OFF,
                            reopen_default=(datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
                            stock_ticker_default=m["stock_ticker"] or guess_ticker(m["question"]),
-                           stock_date_default=m["stock_date"] or earliest_price_date(parse_dt(m["closes_at"])).isoformat())
+                           stock_date_default=m["stock_date"] or earliest_price_date(parse_dt(m["closes_at"])).isoformat()))
+    resp.headers["X-Live-Version"] = g.live_version
+    return resp
 
 
 @app.post("/market/<int:mid>/dispute")
@@ -4965,7 +5084,13 @@ def portfolio():
         "SELECT p.*, o.label, o.market_id, m.question FROM positions p "
         "JOIN outcomes o ON o.id = p.outcome_id JOIN markets m ON m.id = o.market_id "
         "WHERE p.user_id = ? ORDER BY m.closes_at", (uid,)).fetchall()
+    # every market this page shows, built in a few queries instead of a couple per market
+    need = list({r["market_id"] for r in rows} | {r["market_id"] for r in db.execute(
+        "SELECT market_id FROM limit_orders WHERE user_id = ? AND status = 'open'", (uid,))})
     bundles = {}
+    if need:
+        bundles = {b["m"]["id"]: b for b in bundle_many(db, db.execute(
+            f"SELECT * FROM markets WHERE id IN ({','.join('?' * len(need))})", need).fetchall())}
     bonus_credited = set()
     active, settled = [], []
     for r in rows:
@@ -5005,7 +5130,7 @@ def portfolio():
         "JOIN markets m ON m.id = t.market_id WHERE t.user_id = ? ORDER BY t.id DESC LIMIT 30", (uid,)).fetchall()
     worth = net_worths(db)[uid]
     # Joint per-market value, so the KPI matches net worth even when someone holds several outcomes of a market.
-    invested = sum(open_book_values(db).get(uid, {}).values())
+    invested = sum(open_book_values(db, uid).get(uid, {}).values())
     loan_totals = db.execute(
         "SELECT COALESCE(SUM(CASE WHEN status = 'active' AND borrower_id = ? THEN owed END), 0) AS owe, "
         "COALESCE(SUM(CASE WHEN status = 'active' AND lender_id = ? THEN owed END), 0) AS owed, "

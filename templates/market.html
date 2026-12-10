@@ -11,7 +11,7 @@
 <div class="market-layout">
   <div class="market-main">
     <div class="market-head">
-    <div class="card head-card" data-live-state="{{ b.state }}">
+    <div class="card head-card" data-live-state="{{ b.state }}" data-live-version="{{ g.live_version }}">
       <div class="card-meta">
         <span class="meta-left"><span class="tag">{{ b.m.category }}</span>{% if b.m.featured %}<span class="featured">★ Featured</span>{% endif %}</span>
         {% if b.state == 'open' %}<span class="status status-live" title="Betting closes {{ b.m.closes_at|when }}">Open · closes {{ b.m.closes_at|until }}</span>

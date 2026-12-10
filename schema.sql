@@ -171,6 +171,8 @@ CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
 CREATE INDEX IF NOT EXISTS idx_outcomes_market ON outcomes(market_id);
 CREATE INDEX IF NOT EXISTS idx_trades_market   ON trades(market_id);
 CREATE INDEX IF NOT EXISTS idx_trades_user     ON trades(user_id);
+-- covers the volume / trader counts on every market card, so they never read the trades table itself
+CREATE INDEX IF NOT EXISTS idx_trades_market_stats ON trades(market_id, user_id, amount);
 CREATE INDEX IF NOT EXISTS idx_history_market  ON price_history(market_id);
 CREATE INDEX IF NOT EXISTS idx_comments_market ON comments(market_id);
 CREATE INDEX IF NOT EXISTS idx_disputes_market ON disputes(market_id);

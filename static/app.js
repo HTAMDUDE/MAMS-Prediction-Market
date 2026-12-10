@@ -741,14 +741,21 @@ function setupTradeForm(form) {
 function setupLiveMarket(intervalMs = 5000) {
   const head = document.querySelector('[data-live-state]');
   if (!head || head.dataset.liveState !== 'open') return;
-  let busy = false;
+  let busy = false, version = head.dataset.liveVersion || '', skipped = 0;
   const typing = el => el && el.contains(document.activeElement) && document.activeElement !== document.body;
   async function tick() {
     if (busy || document.hidden || document.querySelector('dialog[open]')) return;
     busy = true;
     try {
-      const r = await fetch(location.pathname + location.search, { headers: { 'X-Live': '1' }, credentials: 'same-origin' });
+      // The server answers 204 (no body, almost no work) while nothing changed. Once a minute it gets a full
+      // refresh anyway, for things that change with time alone, like the late fee on cash-outs.
+      const headers = { 'X-Live': '1' };
+      if (version && skipped < 11) headers['X-Live-Version'] = version;
+      const r = await fetch(location.pathname + location.search, { headers, credentials: 'same-origin' });
+      if (r.status === 204) { skipped++; return; }
       if (!r.ok) return;
+      version = r.headers.get('X-Live-Version') || '';
+      skipped = 0;
       const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
       const freshHead = doc.querySelector('[data-live-state]');
       if (!freshHead) return;
