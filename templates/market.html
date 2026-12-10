@@ -124,7 +124,7 @@
     {% if my_line_bets %}
     <div class="card" id="my-line-bets">
       <h2>Your moving-line bets</h2>
-      <p class="muted small">Cashing out early never pays more than your stake. Lines are shown to 1 decimal place, but bets use the exact line.</p>
+      <p class="muted small">Cash-out values are what you'd get right now, after any late fee, and never more than your stake. Cashing out moves the line back, so your other bets on the same market are worth less afterwards. Lines are shown to 1 decimal place, but bets use the exact line.</p>
       <div class="table-scroll">
       <table class="table stack-mobile">
         <thead><tr><th>Your line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">{{ 'Result' if b.state == 'resolved' else 'Cash-out now' }}</th><th></th></tr></thead>
@@ -137,7 +137,7 @@
             <td class="num" data-label="{{ 'Result' if b.state == 'resolved' else 'Cash-out now' }}">
               {% if lb.status == 'open' %}
                 {% if lb.cashout %}
-                  <span class="{{ 'up' if lb.cashout.gross >= lb.stake else 'down' }}"><b>Ⓜ{{ lb.cashout.gross|money }}</b></span>
+                  <span class="{{ 'up' if lb.cashout.net >= lb.stake else 'down' }}"><b>Ⓜ{{ lb.cashout.net|money }}</b></span>{% if lb.cashout.late %}<br><span class="muted small">after Ⓜ{{ lb.cashout.late|money }} late fee</span>{% endif %}
                 {% else %}<span class="muted">Open</span>{% endif %}
               {% elif lb.status == 'won' %}<span class="up"><b>Won Ⓜ{{ lb.payout|money }}</b></span>
               {% elif lb.status == 'pushed' %}<span class="muted">Push · refunded Ⓜ{{ lb.payout|money }}</span>
@@ -148,10 +148,11 @@
             <td class="num">
               {% if lb.status == 'open' and lb.cashout %}
               <form method="post" action="{{ url_for('cashout_line_bet_route', bid=lb.id) }}"
-                    data-confirm="Cash out {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} for Ⓜ{{ lb.cashout.gross|money }}{% if lb.cashout.late %} (minus Ⓜ{{ lb.cashout.late|money }} late fee){% endif %}?"
+                    data-confirm="Cash out {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} for Ⓜ{{ lb.cashout.net|money }}{% if lb.cashout.late %} (after a Ⓜ{{ lb.cashout.late|money }} late fee){% endif %}?"
                     data-confirm-title="Cash out bet?" data-confirm-label="Cash out">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="next" value="{{ url_for('market', mid=b.m.id) }}#my-line-bets">
+                <input type="hidden" name="min_net" value="{{ lb.cashout.net }}">
                 <button class="btn btn-small btn-ghost">Cash out</button>
               </form>
               {% endif %}
@@ -180,7 +181,7 @@
             <td data-label="Locked line"><strong>{{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }}</strong></td>
             <td class="num" data-label="Stake">Ⓜ{{ lb.stake|money }}</td>
             <td class="num" data-label="{{ 'Result' if b.m.status == 'resolved' else 'Cash-out value' }}">
-              {% if lb.status == 'open' and lb.cashout %}<span class="{{ 'up' if lb.cashout.gross >= lb.stake else 'down' }}">Ⓜ{{ lb.cashout.gross|money }}</span>
+              {% if lb.status == 'open' and lb.cashout %}<span class="{{ 'up' if lb.cashout.net >= lb.stake else 'down' }}">Ⓜ{{ lb.cashout.net|money }}</span>
               {% elif lb.status == 'won' %}<span class="up">Won Ⓜ{{ lb.payout|money }}</span>
               {% elif lb.status == 'pushed' %}<span class="muted">Push Ⓜ{{ lb.payout|money }}</span>
               {% elif lb.status == 'lost' %}<span class="down">Lost</span>
@@ -389,6 +390,7 @@
         <div class="field" id="ml-sell-panel" hidden>
           {% if open_ml_bets %}
           <label for="ml-sell-bet">Choose bet to cash out</label>
+          <input type="hidden" name="min_net" id="ml-min-net" value="{{ open_ml_bets[0].cashout.net if open_ml_bets[0].cashout else '' }}">
           <select name="bet_id" id="ml-sell-bet">
             {% for lb in open_ml_bets %}
               <option value="{{ lb.id }}"
@@ -399,7 +401,7 @@
                       data-late="{{ lb.cashout.late if lb.cashout else 0 }}"
                       data-net="{{ lb.cashout.net if lb.cashout else 0 }}"
                       data-new-line="{{ lb.cashout.new_line_text if lb.cashout else b.moving_line.text }}">
-                {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} · Ⓜ{{ lb.stake|money }} stake (cash out Ⓜ{{ (lb.cashout.gross if lb.cashout else 0)|money }})
+                {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} · Ⓜ{{ lb.stake|money }} stake (cash out Ⓜ{{ (lb.cashout.net if lb.cashout else 0)|money }})
               </option>
             {% endfor %}
           </select>

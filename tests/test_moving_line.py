@@ -366,3 +366,37 @@ def test_custom_line_step_and_sell_tab_and_standard_cashout(env):
     rem = db.execute("SELECT shares FROM positions WHERE outcome_id = ?", (yes_id,)).fetchone()
     assert rem is None or rem["shares"] < 1e-6
     db.close()
+
+
+def test_cash_out_shows_what_it_pays(env):
+    alice, bob = make_user("alice", 1000.0), make_user("bob", 1000.0)
+    mid = make_ml_market(line=80.0, closes_at=(datetime.now() + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"))
+    db = appmod.connect()
+    appmod.execute_line_bet(db, alice, mid, "over", 200.0)
+    appmod.execute_line_bet(db, alice, mid, "over", 100.0)
+    appmod.execute_line_bet(db, bob, mid, "under", 50.0)
+    login(env, "alice")
+    page = env.get(f"/market/{mid}").get_data(as_text=True)
+    bets = db.execute("SELECT * FROM line_bets WHERE user_id = ? ORDER BY id", (alice,)).fetchall()
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    first = appmod.quote_moving_line_cashout(m, bets[0])
+    assert first["late"] > 0 and f"Ⓜ{first['net']:,.2f}" in page  # shown after the late fee
+
+    # net worth = cashing everything out one after another
+    worth = appmod.net_worths(db)[alice]
+    second_before = appmod.quote_moving_line_cashout(m, bets[1])["net"]
+    bal = lambda: db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0]
+    start = bal()
+    appmod.cashout_line_bet(db, alice, bets[0]["id"], min_net=first["net"])
+    assert bal() == pytest.approx(start + first["net"])
+
+    # the other bet is now worth less, so a click with the old value is refused and nothing changes
+    with pytest.raises(appmod.TradeError, match="line moved"):
+        appmod.cashout_line_bet(db, alice, bets[1]["id"], min_net=second_before)
+    assert db.execute("SELECT status FROM line_bets WHERE id = ?", (bets[1]["id"],)).fetchone()[0] == "open"
+    m = db.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+    q = appmod.quote_moving_line_cashout(m, bets[1])
+    appmod.cashout_line_bet(db, alice, bets[1]["id"], min_net=q["net"])
+    # gross values add up to the net worth figure (net worth leaves out late fees, like normal markets)
+    assert worth == pytest.approx(start + first["gross"] + q["gross"], abs=0.02)
+    db.close()

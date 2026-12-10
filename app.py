@@ -943,6 +943,21 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
     }
 
 
+def liquidate_line_bets(m, bets):
+    """What cashing out all of `bets` (one player's open bets in market m) would pay right now, before any late fee.
+    Each cash-out moves the line back and lowers the rest, so they're cashed one after another, best first: this is
+    what the player could actually get, not the sum of each bet's value on its own."""
+    state = dict(m)
+    left, total = list(bets), 0.0
+    while left:
+        quotes = [(quote_moving_line_cashout(state, b), b) for b in left]
+        q, best = max(quotes, key=lambda x: x[0]["gross"])
+        total += q["gross"]
+        state["ou_line"] = q["new_line"]
+        left.remove(best)
+    return cents(total)
+
+
 def quote_moving_line_cashout(m, bet, move_line=True):
     """Formula-based early cash-out value for an open Moving-Line bet.
     Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint.
@@ -1445,11 +1460,12 @@ def open_book_values(db):
     if ml_markets:
         mids = list(ml_markets.keys())
         ph = ",".join("?" * len(mids))
+        groups = {}
         for bet in db.execute(f"SELECT user_id, market_id, side, stake, locked_line FROM line_bets "
                               f"WHERE status = 'open' AND market_id IN ({ph})", mids):
-            val = quote_moving_line_cashout(ml_markets[bet["market_id"]], bet, move_line=False)["gross"]
-            per = result.setdefault(bet["user_id"], {})
-            per[bet["market_id"]] = cents(per.get(bet["market_id"], 0.0) + val)
+            groups.setdefault((bet["user_id"], bet["market_id"]), []).append(bet)
+        for (uid, mid), bets in groups.items():
+            result.setdefault(uid, {})[mid] = liquidate_line_bets(ml_markets[mid], bets)
     return result
 
 
@@ -2727,8 +2743,9 @@ def execute_line_bet(db, user_id, market_id, side, stake, worst_line=None):
         raise
 
 
-def cashout_line_bet(db, user_id, bet_id):
-    """Cash out an open Moving-Line bet early using the formula and move the line back."""
+def cashout_line_bet(db, user_id, bet_id, min_net=None):
+    """Cash out an open Moving-Line bet early using the formula and move the line back. `min_net` is the amount
+    the page showed: if the line has moved since and it would now pay less, nothing happens."""
     db.execute("BEGIN IMMEDIATE")
     try:
         bet = db.execute("SELECT * FROM line_bets WHERE id = ?", (bet_id,)).fetchone()
@@ -2745,6 +2762,9 @@ def cashout_line_bet(db, user_id, bet_id):
         outs = get_outcomes(db, m["id"])
         user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         q = quote_moving_line_cashout(m, bet, move_line=True)
+        if min_net is not None and q["net"] < min_net - 0.005:
+            raise TradeError(f"The line moved since you loaded the page, so this bet now pays Ⓜ{q['net']:,.2f} instead "
+                             f"of Ⓜ{min_net:,.2f}. Nothing was sold; check the new value and try again.")
         now = now_str()
         t = late_multiplier(m)
         side_title = "Over" if bet["side"] == "over" else "Under"
@@ -2778,8 +2798,8 @@ def cashout_line_bet(db, user_id, bet_id):
         process_line_limit_orders(db, m["id"])
         db.execute("COMMIT")
         new_txt = line_text(q["new_line"], m["ou_unit"])
-        late_txt = f" (minus Ⓜ{q['late']:,.2f} late fee)" if q["late"] else ""
-        return f"Cashed out {side_title} {line_txt} for Ⓜ{q['gross']:,.2f}{late_txt}. Line is now {new_txt}."
+        late_txt = f" (after a Ⓜ{q['late']:,.2f} late fee)" if q["late"] else ""
+        return f"Cashed out {side_title} {line_txt} for Ⓜ{q['net']:,.2f}{late_txt}. Line is now {new_txt}."
     except Exception:
         db.execute("ROLLBACK")
         raise
@@ -4648,7 +4668,7 @@ def trade(mid):
             bet = db.execute("SELECT market_id FROM line_bets WHERE id = ?", (bet_id,)).fetchone()
             if bet is None or bet["market_id"] != mid:
                 raise TradeError("Pick one of your open bets to sell.")
-            flash(cashout_line_bet(db, g.user["id"], bet_id), "success")
+            flash(cashout_line_bet(db, g.user["id"], bet_id, read_min_net()), "success")
             session["celebrate"] = {"kind": "sell", "from": g.user["balance"], "color": "--no"}
         except (ValueError, TradeError) as e:
             flash(str(e) or "Pick one of your open bets to sell.", "error")
@@ -4735,13 +4755,22 @@ def trade(mid):
     return redirect(url_for("market", mid=mid))
 
 
+def read_min_net():
+    """The cash-out amount the page showed (sent with the form), or None."""
+    try:
+        v = float(request.form.get("min_net", ""))
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
 @app.post("/line-bets/<int:bid>/cashout")
 @login_required
 def cashout_line_bet_route(bid):
     db = get_db()
     bet = db.execute("SELECT market_id FROM line_bets WHERE id = ?", (bid,)).fetchone()
     try:
-        msg = cashout_line_bet(db, g.user["id"], bid)
+        msg = cashout_line_bet(db, g.user["id"], bid, read_min_net())
         flash(msg, "success")
     except TradeError as e:
         flash(str(e), "error")
@@ -5006,7 +5035,7 @@ def portfolio():
     return render_template("portfolio.html", active=active, settled=settled, trades=trades, worth=worth,
                            invested=invested,
                            rows_total=sum(i["value"] for i in active) + sum(
-                               (lb["cashout"]["gross"] if lb["cashout"] else 0.0) for lb in active_line_bets),
+                               (lb["cashout"]["net"] if lb["cashout"] else 0.0) for lb in active_line_bets),
                            loan_totals=loan_totals, limit_orders=limit_orders,
                            active_line_bets=active_line_bets, settled_line_bets=settled_line_bets)
 

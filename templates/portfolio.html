@@ -65,7 +65,7 @@
 {% if active_line_bets %}
 <div class="card" id="line-bets">
   <h2>Open moving-line bets <span class="muted small">{{ active_line_bets|length }}</span></h2>
-  <p class="muted small">Cashing out early never pays more than your stake. Lines are shown to 1 decimal place, but bets use the exact line.</p>
+  <p class="muted small">Cash-out values are what you'd get right now, after any late fee, and never more than your stake. Cashing out moves the line back, so your other bets on the same market are worth less afterwards. Lines are shown to 1 decimal place, but bets use the exact line.</p>
   <div class="table-scroll">
   <table class="table stack-mobile">
     <thead><tr><th>Market</th><th>Your line</th><th class="num">Current line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">Cash-out now</th><th></th></tr></thead>
@@ -78,16 +78,17 @@
         <td class="num" data-label="Current line">{{ lb.b.moving_line.text }}</td>
         <td class="num" data-label="Stake">Ⓜ{{ lb.stake|money }}</td>
         <td class="num" data-label="Pays if right">Ⓜ{{ lb.max_payout|money }}</td>
-        <td class="num {% if lb.cashout %}{{ 'up' if lb.cashout.gross >= lb.stake else 'down' }}{% endif %}" data-label="Cash-out now">
-          {% if lb.cashout %}Ⓜ{{ lb.cashout.gross|money }}{% else %}<span class="muted">—</span>{% endif %}
+        <td class="num {% if lb.cashout %}{{ 'up' if lb.cashout.net >= lb.stake else 'down' }}{% endif %}" data-label="Cash-out now">
+          {% if lb.cashout %}Ⓜ{{ lb.cashout.net|money }}{% if lb.cashout.late %}<br><span class="muted small">after Ⓜ{{ lb.cashout.late|money }} late fee</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}
         </td>
         <td class="num">
           {% if lb.cashout %}
           <form method="post" action="{{ url_for('cashout_line_bet_route', bid=lb.id) }}"
-                data-confirm="Cash out {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} for Ⓜ{{ lb.cashout.gross|money }}?"
+                data-confirm="Cash out {{ 'Over' if lb.side == 'over' else 'Under' }} {{ lb.line_text }} for Ⓜ{{ lb.cashout.net|money }}{% if lb.cashout.late %} (after a Ⓜ{{ lb.cashout.late|money }} late fee){% endif %}?"
                 data-confirm-title="Cash out bet?" data-confirm-label="Cash out">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="next" value="{{ url_for('portfolio') }}#line-bets">
+            <input type="hidden" name="min_net" value="{{ lb.cashout.net }}">
             <button class="btn btn-small btn-ghost">Cash out</button>
           </form>
           {% endif %}

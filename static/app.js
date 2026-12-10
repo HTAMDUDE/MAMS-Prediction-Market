@@ -439,6 +439,8 @@ function setupTradeForm(form) {
       return;
     }
     const opt = mlSellBet.options[mlSellBet.selectedIndex];
+    const minNet = form.querySelector('#ml-min-net');
+    if (minNet) minNet.value = opt.dataset.net || '';  // the server refuses if the bet would now pay less
     const sideTitle = opt.dataset.side || '';
     const lineText = opt.dataset.lineText || '';
     const stake = parseFloat(opt.dataset.stake) || 0;
