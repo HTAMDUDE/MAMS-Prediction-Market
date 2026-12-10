@@ -1282,16 +1282,35 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 .casino-rules ul { padding-left: 18px; margin: 8px 0 0; }
 .casino-rules .table td { padding: 6px 4px; }
 .slot-window {
-  display: flex; justify-content: center; gap: 10px; padding: 18px 12px; border-radius: 14px;
+  --reel-h: 84px;
+  display: flex; justify-content: center; gap: 10px; padding: 16px 12px; border-radius: 14px;
   background: var(--surface-2); border: 1.5px solid var(--line-strong);
 }
-.slot-window.slot-win { border-color: var(--gold); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 25%, transparent); }
 .slot-reel {
-  display: inline-flex; align-items: center; justify-content: center; width: 72px; height: 72px; font-size: 2.6rem;
+  position: relative; display: block; width: 76px; height: var(--reel-h); overflow: hidden;
   border-radius: 12px; background: var(--surface); border: 1px solid var(--line);
 }
-.slot-reel.spin { animation: slot-drop .5s cubic-bezier(.2, .9, .3, 1.2) both; animation-delay: calc(var(--i) * .15s); }
-@keyframes slot-drop { from { transform: translateY(-40%); opacity: 0; } to { transform: none; opacity: 1; } }
+.slot-reel::after { /* curved-glass shading so symbols look like they roll over a drum */
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(180deg, rgba(0, 0, 0, .22), transparent 28%, transparent 72%, rgba(0, 0, 0, .22));
+}
+.slot-strip { display: flex; flex-direction: column; transform: translateY(calc(var(--n, 0) * var(--reel-h) * -1)); }
+.slot-strip > span { display: flex; align-items: center; justify-content: center; height: var(--reel-h); flex: none; font-size: 2.7rem; }
+/* each reel spins longer than the one before, so they stop one at a time, left to right, with a small bounce */
+.slot-strip:not(.idle) {
+  animation: reel-spin calc(1.2s + var(--i) * .7s) cubic-bezier(.1, .55, .25, 1.08) both,
+             reel-blur calc(1.2s + var(--i) * .7s) ease-in both;
+}
+@keyframes reel-spin { from { transform: translateY(0); } }
+@keyframes reel-blur { from { filter: blur(2.5px); } 80% { filter: blur(.5px); } to { filter: none; } }
+/* while the spin request is on its way */
+.slot-window.busy .slot-strip { animation: reel-wait .18s linear infinite; }
+@keyframes reel-wait { 0% { transform: translateY(-14px); filter: blur(2.5px); } 100% { transform: translateY(14px); filter: blur(2.5px); } }
+/* the result and the win glow appear when the last reel stops (keep in sync with SLOT_REVEAL_MS in app.js) */
+.slot-result.reveal { animation: reveal .35s 2.6s ease-out both; }
+.slot-window.slot-win { animation: slot-glow .5s 2.6s ease-out both; }
+@keyframes reveal { from { opacity: 0; transform: translateY(6px); } }
+@keyframes slot-glow { to { border-color: var(--gold); box-shadow: 0 0 0 4px color-mix(in srgb, var(--gold) 30%, transparent); } }
 .slot-result, .bj-result { text-align: center; font-weight: 650; margin: 12px 0 0; }
 .bj-table { display: flex; flex-direction: column; gap: 14px; padding: 14px; border-radius: 14px;
   background: color-mix(in srgb, var(--yes) 10%, var(--surface-2)); border: 1px solid var(--line); }
@@ -1309,4 +1328,7 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 .bj-moves { margin-top: 14px; }
 .bj-moves form, .bj-moves .btn { flex: 1; }
 .kind-casino, .kind-lottery { background: var(--gold-tint); color: color-mix(in srgb, var(--gold) 70%, var(--ink)); }
-@media (prefers-reduced-motion: reduce) { .slot-reel.spin, .playing-card { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .slot-strip, .slot-window.busy .slot-strip, .slot-result.reveal, .playing-card { animation: none !important; }
+  .slot-window.slot-win { animation-delay: 0s; }
+}

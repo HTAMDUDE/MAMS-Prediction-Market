@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% block title %}Casino · MAMS Prediction Market{% endblock %}
-{% macro bet_form(action, label, btn_class, disabled=false) %}
-  <form method="post" action="{{ action }}" class="stack casino-bet">
+{% macro bet_form(action, label, btn_class, disabled=false, last=10, slots=false) %}
+  <form method="post" action="{{ action }}" class="stack casino-bet" {{ 'data-slot-form' if slots }}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="field">
       <span>Bet <em class="muted">(up to your Ⓜ{{ own_cash|money }} of own cash)</em></span>
       <div class="amount-box">
         <span class="prefix" aria-hidden="true">Ⓜ</span>
-        <input type="number" name="bet" min="0.01" step="0.01" value="10"
+        <input type="number" name="bet" min="0.01" step="0.01" value="{{ '%g'|format(last) }}"
                inputmode="decimal" required aria-label="Bet amount" {{ 'disabled' if disabled }}>
       </div>
     </div>
@@ -37,21 +37,25 @@
 <div class="casino-grid">
   <div class="card" id="slots">
     <h2>Slots</h2>
-    <div class="slot-window {{ 'slot-win' if last_slots and last_slots.payout }}" aria-live="polite">
+    <div class="slot-window {{ 'slot-win' if last_slots and last_slots.payout }}" data-casino-fx>
       {% if last_slots %}
-        {% for s in last_slots.symbols %}<span class="slot-reel spin" style="--i: {{ loop.index0 }}">{{ s }}</span>{% endfor %}
+        {% for strip in last_slots.strips %}
+          <span class="slot-reel" aria-label="{{ strip[-2] }}"><span class="slot-strip" style="--n: {{ strip|length - 2 }}; --i: {{ loop.index0 }}" aria-hidden="true">
+            {%- for s in strip %}<span>{{ s }}</span>{% endfor -%}
+          </span></span>
+        {% endfor %}
       {% else %}
-        <span class="slot-reel">❔</span><span class="slot-reel">❔</span><span class="slot-reel">❔</span>
+        {% for _ in range(3) %}<span class="slot-reel"><span class="slot-strip idle"><span>❔</span></span></span>{% endfor %}
       {% endif %}
     </div>
     {% if last_slots %}
-      <p class="slot-result {{ 'up' if last_slots.payout > last_slots.bet else ('down' if not last_slots.payout else '') }}">
+      <p class="slot-result reveal {{ 'up' if last_slots.payout > last_slots.bet else ('down' if not last_slots.payout else '') }}">
         {% if last_slots.payout %}Won Ⓜ{{ last_slots.payout|money }} ({{ last_slots.mult }}× your Ⓜ{{ last_slots.bet|money }} bet)
         {% else %}No win. You lost Ⓜ{{ last_slots.bet|money }}.{% endif %}
       </p>
     {% endif %}
     {% if user %}
-      {{ bet_form(url_for('casino_slots'), 'Spin', 'btn-gold', closed or overdue_message) }}
+      {{ bet_form(url_for('casino_slots'), 'Spin', 'btn-gold', closed or overdue_message, last_bets.slots, true) }}
     {% else %}
       <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>
     {% endif %}
@@ -72,7 +76,7 @@
       {% if hand %}<span class="muted small">Bet Ⓜ{{ hand.bet|money }}{% if hand.doubled %} (doubled){% endif %}</span>{% endif %}
     </div>
     {% if hand %}
-      <div class="bj-table">
+      <div class="bj-table" data-casino-fx>
         <div class="bj-row">
           <span class="muted small">Dealer · {% if hand.dealer_hidden %}showing {% endif %}{{ hand.dealer_total }}</span>
           <div class="bj-cards">
@@ -109,7 +113,7 @@
     {% endif %}
     {% if user %}
       {% if not hand or hand.done %}
-        {{ bet_form(url_for('casino_blackjack_deal'), 'Deal', 'btn-brand', closed or overdue_message) }}
+        {{ bet_form(url_for('casino_blackjack_deal'), 'Deal', 'btn-brand', closed or overdue_message, last_bets.blackjack) }}
       {% endif %}
     {% else %}
       <a class="btn btn-block" href="{{ url_for('login', next=url_for('casino_page')) }}">Log in to play</a>

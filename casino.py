@@ -47,6 +47,13 @@ def slot_emoji(key):
     return SLOT_SYMBOLS[key][0]
 
 
+def reel_strip(final, length):
+    """Symbols for a reel to scroll past before stopping on `final`, plus one after it that peeks in as the reel
+    bounces to a stop (just for the animation; the result is already decided)."""
+    filler = [slot_emoji(k) for k in _rng.choices(_SLOT_KEYS, weights=_SLOT_WEIGHTS, k=length)]
+    return filler[:-1] + [slot_emoji(final)] + filler[-1:]
+
+
 # ---------------------------------------------------------------- blackjack
 # Six decks, reshuffled for every hand (so counting cards does nothing). Blackjack pays 3 to 2, the dealer stands on
 # every 17 and checks for blackjack before you act, you can double on your first two cards, and there's no splitting

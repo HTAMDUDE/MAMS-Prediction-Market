@@ -263,3 +263,17 @@ def test_no_bet_size_limit(env, monkeypatch):
     appmod.play_slots(db, uid, 0.01)            # and a single cent
     assert balance(db, uid) == 40000.07
     db.close()
+
+
+def test_bet_boxes_start_at_the_last_bet(env, monkeypatch):
+    make_user("alice")
+    login(env, "alice")
+    page = env.get("/casino")
+    assert page.get_data(as_text=True).count('name="bet"') == 2 and 'value="10"' in page.get_data(as_text=True)
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
+    env.post("/casino/slots", data={"csrf_token": csrf(page), "bet": "12.5"})
+    rig(monkeypatch, "6♠", "10♥", "5♦", "7♣", "10♠")
+    env.post("/casino/blackjack/deal", data={"csrf_token": csrf(page), "bet": "40"})
+    env.post("/casino/blackjack/double", data={"csrf_token": csrf(page)})  # a doubled hand still remembers 40
+    html = env.get("/casino").get_data(as_text=True)
+    assert 'value="12.5"' in html and 'value="40"' in html

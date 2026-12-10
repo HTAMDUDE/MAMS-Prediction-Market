@@ -5776,6 +5776,7 @@ def casino_page():
     db = get_db()
     hand = last_slots = None
     recent, totals, own_cash = [], None, 0.0
+    last_bets = {"slots": 10.0, "blackjack": 10.0}
     if g.user:
         uid = g.user["id"]
         game = open_blackjack_hand(db, uid)
@@ -5790,8 +5791,15 @@ def casino_page():
                              (slot_id, uid)).fetchone()
             if row:
                 reels = json.loads(row["state"])["reels"]
-                last_slots = {"symbols": [casino.slot_emoji(k) for k in reels], "bet": row["bet"],
+                # reels stop one at a time, left to right: later reels scroll past more symbols
+                last_slots = {"strips": [casino.reel_strip(k, 16 + 7 * i) for i, k in enumerate(reels)], "bet": row["bet"],
                               "payout": row["payout"], "mult": casino.slot_multiplier(reels)}
+        for game_name in ("slots", "blackjack"):  # each bet box starts at what was bet last time
+            row = db.execute("SELECT bet, state FROM casino_games WHERE user_id = ? AND game = ? ORDER BY id DESC "
+                             "LIMIT 1", (uid, game_name)).fetchone()
+            if row:
+                doubled = game_name == "blackjack" and json.loads(row["state"]).get("doubled")
+                last_bets[game_name] = cents(row["bet"] / 2 if doubled else row["bet"])
         recent = db.execute("SELECT * FROM casino_games WHERE user_id = ? AND status = 'done' "
                             "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
         totals = db.execute("SELECT COUNT(*) AS n, COALESCE(SUM(bet), 0) AS bet, COALESCE(SUM(payout), 0) AS paid "
@@ -5801,7 +5809,7 @@ def casino_page():
         own_cash = max(0.0, cents(g.user["balance"] - owed))
     paytable = [(casino.slot_emoji(k) * 3, v[2]) for k, v in reversed(list(casino.SLOT_SYMBOLS.items()))]
     return render_template("casino.html", hand=hand, last_slots=last_slots, recent=recent, totals=totals,
-                           own_cash=own_cash, paytable=paytable, two_cherries=casino.SLOT_TWO_CHERRIES,
+                           own_cash=own_cash, last_bets=last_bets, paytable=paytable, two_cherries=casino.SLOT_TWO_CHERRIES,
                            cherry_emoji=casino.slot_emoji("cherry"),
                            overdue_message=overdue_block(db, g.user["id"]) if g.user else None)
 
@@ -5811,8 +5819,11 @@ def casino_page():
 def casino_slots():
     if not _casino_rate_limited():
         try:
+            before = g.user["balance"]
             row = play_slots(get_db(), g.user["id"], _casino_bet_from_form())
             session["casino_spin"] = row["id"]
+            # the top bar keeps the old balance until the last reel stops (see SLOT_REVEAL_MS in app.js)
+            session["celebrate"] = {"kind": "casino", "from": before, "delay": "slots", "win": row["payout"] > row["bet"]}
         except TradeError as e:
             flash(str(e), "error")
     return redirect(url_for("casino_page") + "#slots")
@@ -5823,8 +5834,10 @@ def casino_slots():
 def casino_blackjack_deal():
     if not _casino_rate_limited():
         try:
+            before = g.user["balance"]
             row = start_blackjack(get_db(), g.user["id"], _casino_bet_from_form())
             session["casino_hand"] = row["id"]
+            session["celebrate"] = {"kind": "casino", "from": before, "win": row["payout"] > row["bet"]}
         except TradeError as e:
             flash(str(e), "error")
     return redirect(url_for("casino_page") + "#blackjack")
@@ -5834,8 +5847,11 @@ def casino_blackjack_deal():
 @login_required
 def casino_blackjack_move(action):
     try:
+        before = g.user["balance"]
         row = blackjack_action(get_db(), g.user["id"], action)
         session["casino_hand"] = row["id"]
+        session["celebrate"] = {"kind": "casino", "from": before,
+                                "win": row["status"] == "done" and row["payout"] > row["bet"]}
     except TradeError as e:
         flash(str(e), "error")
     return redirect(url_for("casino_page") + "#blackjack")

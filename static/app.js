@@ -27,7 +27,7 @@ function tween(el, from, to, ms, format) {
   if (reducedMotion() || from === to || !isFinite(from)) { el.textContent = format(to); return; }
   const start = performance.now();
   const step = now => {
-    const k = Math.min(1, (now - start) / ms);
+    const k = Math.min(1, Math.max(0, (now - start) / ms));  // a frame can be stamped just before `start`
     const e = 1 - Math.pow(1 - k, 3);
     el.textContent = format(from + (to - from) * e);
     if (k < 1) el._tween = requestAnimationFrame(step);
@@ -1103,6 +1103,16 @@ function setupBetBar() {
 
 // After a trade or the daily bonus the server leaves a note on <body>: tick the balance over from the old amount
 // and play a short burst — confetti for a buy, coins flying into the balance for a sale or the bonus.
+const SLOT_REVEAL_MS = 2700;  // when the last slot reel stops (see .slot-result.reveal in style.css)
+
+// start the reels moving as soon as Spin is pressed, while the result is fetched
+document.querySelectorAll('form[data-slot-form]').forEach(form => {
+  form.addEventListener('submit', () => {
+    const win = document.querySelector('.slot-window');
+    if (win && !reducedMotion()) win.classList.add('busy');
+  });
+});
+
 (function celebrate() {
   const raw = document.body.dataset.celebrate;
   if (!raw) return;
@@ -1124,6 +1134,16 @@ function setupBetBar() {
   const v = name => css.getPropertyValue(name).trim();
   const balRect = () => (bal && bal.offsetParent ? bal.getBoundingClientRect() : null);
 
+  if (c.kind === 'casino') {
+    // slots: hold the old balance until the last reel stops, then confetti for a win
+    setTimeout(() => {
+      const fx = document.querySelector('[data-casino-fx]');
+      const r = fx && fx.getBoundingClientRect();
+      if (c.win && r) confetti({ x: r.left + r.width / 2, y: r.top + r.height / 2 }, [v('--gold'), v('--yes'), v('--brand'), v('--ink')]);
+      tick();
+    }, c.delay === 'slots' ? SLOT_REVEAL_MS : 250);
+    return;
+  }
   if (c.kind === 'buy') {
     const btn = document.getElementById('submit-btn');
     const r = btn && btn.getBoundingClientRect();
