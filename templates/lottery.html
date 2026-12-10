@@ -34,6 +34,7 @@
   <div class="lottery-meta">
     {% if user and user.is_admin %}<span>Tickets sold: <b>{{ sold }}</b> (Ⓜ{{ draw.ticket_sales|money }}, admins only)</span>{% endif %}
     <span>Fees: <b>Ⓜ{{ draw.fee_inflows|money }}</b></span>
+    {% if draw.casino_inflows %}<span>Casino losses: <b>Ⓜ{{ draw.casino_inflows|money }}</b></span>{% endif %}
     {% if draw.admin_adjust %}<span>Admin adjustments: <b>{{ draw.admin_adjust|signed_money }}</b></span>{% endif %}
     {% if draw.market_id %}<span><a href="{{ url_for('market', mid=draw.market_id) }}">Bet on whether the jackpot is won this week →</a></span>{% endif %}
   </div>

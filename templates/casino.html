@@ -19,7 +19,8 @@
   <div>
     <h1>Casino</h1>
     <p class="muted">Slots and blackjack for {{ CURRENCY }}. The house has a small edge, so over time you'll lose a
-      little more than you win. Bets come from your own cash, never from loans.</p>
+      little more than you win. Everything lost here goes into the <a href="{{ url_for('lottery') }}">weekly lottery
+      pot</a>. Bets come from your own cash, never from loans.</p>
   </div>
   <a class="btn btn-small btn-ghost" href="{{ url_for('balance_history') }}">Balance history →</a>
 </div>

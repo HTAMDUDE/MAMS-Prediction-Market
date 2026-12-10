@@ -127,8 +127,8 @@ LOTTERY_MAX_PER_USER = 100        # max tickets one player can buy in a single w
 LOTTERY_DRAW_WEEKDAY = 4          # Friday (Monday = 0)
 LOTTERY_DRAW_HOUR = 14            # 2:45 PM school time
 LOTTERY_DRAW_MINUTE = 45
-# Casino (slots and blackjack). Bets come only from a player's own cash, never from loans. The house keeps a small
-# edge, so on average the casino removes coins rather than creating them; nothing it takes goes anywhere else.
+# Casino (slots and blackjack). Bets come only from a player's own cash, never from loans. Whatever a player loses
+# on a game goes into the weekly lottery pot; winnings are paid by the house.
 CASINO_MIN_BET = 1.0
 CASINO_MAX_BET = 250.0
 CASINO_LIMITS = ((30, 60), (300, 3600))  # games started per user: 30 a minute, 300 an hour
@@ -372,7 +372,8 @@ NEW_COLUMNS = {
     # via: 'loan' marks shares handed from a borrower to their lender to pay off an overdue loan
     "trades": [("via", "TEXT"), ("side", "TEXT NOT NULL DEFAULT 'for'")],
     "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'"), ("target_line", "REAL")],
-    "lottery_draws": [("market_id", "INTEGER REFERENCES markets(id)")],
+    "lottery_draws": [("market_id", "INTEGER REFERENCES markets(id)"),
+                      ("casino_inflows", "REAL NOT NULL DEFAULT 0")],  # what players lost at the casino
     # min_score: an offer only borrowers with at least this credit score may take
     "loans": [("min_score", "INTEGER"),
               # late_at: when the first late fee was added; penalty: all late fees so far; late_fees: how many
@@ -603,7 +604,7 @@ def add_to_lottery_pot(db, amount, source="fee"):
     if amt < 0.01:
         return
     draw = ensure_open_lottery_draw(db)
-    col = "ticket_sales" if source == "ticket" else ("admin_adjust" if source == "admin" else "fee_inflows")
+    col = {"ticket": "ticket_sales", "admin": "admin_adjust", "casino": "casino_inflows"}.get(source, "fee_inflows")
     db.execute(
         f"UPDATE lottery_draws SET pot = ROUND(pot + ?, 2), {col} = ROUND({col} + ?, 2) WHERE id = ?",
         (amt, amt, draw["id"]),
@@ -5619,6 +5620,12 @@ def _casino_check_bet(db, user_id, bet, extra=False):
     return bet
 
 
+def _casino_house_take(db, bet, payout):
+    """A lost game's loss (bet minus anything paid back) goes into the weekly lottery pot."""
+    if bet > payout:
+        add_to_lottery_pot(db, bet - payout, "casino")
+
+
 def _casino_pay(db, user_id, amount, detail):
     """Move `amount` into (positive) or out of (negative) a player's balance and log it as casino activity."""
     if abs(amount) < 0.005:
@@ -5641,6 +5648,7 @@ def play_slots(db, user_id, bet):
         _casino_pay(db, user_id, -bet, f"Slots: bet Ⓜ{bet:,.2f}")
         if payout:
             _casino_pay(db, user_id, payout, f"Slots: {shown} paid Ⓜ{payout:,.2f} ({mult}×)")
+        _casino_house_take(db, bet, payout)
         now = now_str()
         cur = db.execute("INSERT INTO casino_games (user_id, game, bet, payout, status, result, state, created_at, "
                          "finished_at) VALUES (?, 'slots', ?, ?, 'done', ?, ?, ?, ?)",
@@ -5665,6 +5673,7 @@ def _finish_blackjack(db, game, state):
     if payout:
         _casino_pay(db, game["user_id"], payout,
                     f"Blackjack: {BJ_RESULT_TEXT[result].lower().rstrip('!')}, paid Ⓜ{payout:,.2f}")
+    _casino_house_take(db, game["bet"], payout)
     db.execute("UPDATE casino_games SET status = 'done', result = ?, payout = ?, state = ?, finished_at = ? "
                "WHERE id = ?", (result, payout, json.dumps(state), now_str(), game["id"]))
 

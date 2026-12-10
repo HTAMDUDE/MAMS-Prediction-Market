@@ -387,6 +387,7 @@ CREATE TABLE IF NOT EXISTS lottery_draws (
     pot           REAL NOT NULL DEFAULT 2000,
     ticket_sales  REAL NOT NULL DEFAULT 0,
     fee_inflows   REAL NOT NULL DEFAULT 0,
+    casino_inflows REAL NOT NULL DEFAULT 0,        -- what players lost at the casino
     admin_adjust  REAL NOT NULL DEFAULT 0,
     winning_code  TEXT,                            -- e.g. '472', revealed when drawn
     jackpot_paid  REAL NOT NULL DEFAULT 0,

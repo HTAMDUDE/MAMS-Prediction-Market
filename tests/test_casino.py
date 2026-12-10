@@ -234,3 +234,21 @@ def test_deleting_an_account_removes_its_games(env, monkeypatch):
     appmod.delete_account(db, uid)
     assert db.execute("SELECT COUNT(*) FROM casino_games").fetchone()[0] == 0
     db.close()
+
+
+def test_casino_losses_go_into_the_lottery_pot(env, monkeypatch):
+    uid = make_user("alice")
+    db = appmod.connect()
+    pot = lambda: db.execute("SELECT pot, casino_inflows FROM lottery_draws WHERE status = 'open'").fetchone()
+    start = pot()["pot"]
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["lemon", "bell", "star"])
+    appmod.play_slots(db, uid, 10)                       # lost 10
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "bell", "star"])
+    appmod.play_slots(db, uid, 10)                       # bet back: nothing lost
+    monkeypatch.setattr(casino, "spin_reels", lambda: ["cherry", "cherry", "cherry"])
+    appmod.play_slots(db, uid, 10)                       # won: nothing lost, and the pot doesn't pay it
+    rig(monkeypatch, "10♠", "10♥", "6♦", "9♣")
+    appmod.start_blackjack(db, uid, 25)
+    appmod.blackjack_action(db, uid, "stand")            # 16 vs 19: lost 25
+    assert pot()["pot"] == start + 35 and pot()["casino_inflows"] == 35
+    db.close()
