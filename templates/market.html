@@ -11,7 +11,7 @@
 <div class="market-layout">
   <div class="market-main">
     <div class="market-head">
-    <div class="card head-card">
+    <div class="card head-card" data-live-state="{{ b.state }}">
       <div class="card-meta">
         <span class="meta-left"><span class="tag">{{ b.m.category }}</span>{% if b.m.featured %}<span class="featured">★ Featured</span>{% endif %}</span>
         {% if b.state == 'open' %}<span class="status status-live" title="Betting closes {{ b.m.closes_at|when }}">Open · closes {{ b.m.closes_at|until }}</span>
@@ -43,12 +43,12 @@
 
       {% if b.moving_line and live_prices %}
         <div class="head-chance">
-          <span class="chance-pct">{{ b.moving_line.text }}</span>
+          <span class="chance-pct" data-live-text="ml-line">{{ b.moving_line.text }}</span>
           <span class="muted">current line · 50/50</span>
         </div>
       {% elif b.binary and live_prices %}
         <div class="head-chance">
-          <span class="chance-pct" data-count>{{ b.outcomes[0].price|pct }}</span>
+          <span class="chance-pct" data-count data-live-text="chance">{{ b.outcomes[0].price|pct }}</span>
           <span class="muted">chance of {{ b.outcomes[0].label if b.ou else 'Yes' }}</span>
           {{ delta(trend, 0, ' today') }}
         </div>
@@ -72,7 +72,12 @@
       {% if b.binary and b.state == 'open' %}
         <div class="yesno-big">
           {% for o in b.outcomes %}
-            <button type="button" class="price-btn lg {{ 'yes' if loop.first else 'no' }}" data-pick="{{ o.id }}">Buy {{ ('Over' if loop.first else 'Under') if b.ou else o.label }} <b>{{ o.price|cents_label }}</b></button>
+            {% if b.moving_line %}
+            {# the line this side would lock at for the amount typed (app.js); before that, the current line #}
+            <button type="button" class="price-btn lg {{ 'yes' if loop.first else 'no' }}" data-pick="{{ o.id }}">Bet {{ 'Over' if loop.first else 'Under' }} <b data-ml-lock="{{ loop.index0 }}">{{ b.moving_line.text }}</b></button>
+            {% else %}
+            <button type="button" class="price-btn lg {{ 'yes' if loop.first else 'no' }}" data-pick="{{ o.id }}">Buy {{ ('Over' if loop.first else 'Under') if b.ou else o.label }} <b data-live-text="btn-{{ o.id }}">{{ o.price|cents_label }}</b></button>
+            {% endif %}
           {% endfor %}
         </div>
       {% else %}
@@ -81,11 +86,11 @@
             {% set won = b.state == 'resolved' and o.id == b.m.resolved_outcome_id %}
             <div class="outcome-row {{ 'winner' if won }} {{ 'loser' if b.state == 'resolved' and not won }}">
               <div class="outcome-name"><i class="dot" style="background: {{ ocolor(b, loop.index0) }}"></i><span>{{ o.label }}</span></div>
-              <div class="outcome-pct"><strong>{{ o.price|pct }}</strong>{{ delta(trend, loop.index0) }}</div>
+              <div class="outcome-pct"><strong data-live-text="pct-{{ o.id }}">{{ o.price|pct }}</strong>{{ delta(trend, loop.index0) }}</div>
               {% if b.state == 'open' %}
                 <div class="outcome-actions">
-                  <button type="button" class="price-btn yes" data-pick="{{ o.id }}" data-pick-side="for">Buy <b>{{ o.price|cents_label }}</b></button>
-                  <button type="button" class="price-btn no" data-pick="{{ o.id }}" data-pick-side="against">Against <b>{{ (1 - o.price)|cents_label }}</b></button>
+                  <button type="button" class="price-btn yes" data-pick="{{ o.id }}" data-pick-side="for">Buy <b data-live-text="buy-{{ o.id }}">{{ o.price|cents_label }}</b></button>
+                  <button type="button" class="price-btn no" data-pick="{{ o.id }}" data-pick-side="against">Against <b data-live-text="against-{{ o.id }}">{{ (1 - o.price)|cents_label }}</b></button>
                 </div>
               {% else %}<span></span>{% endif %}
             </div>
@@ -93,7 +98,7 @@
         </div>
       {% endif %}
 
-      <div class="stats">
+      <div class="stats" data-live-text="stats">
         <span><b>Ⓜ{{ b.volume|money }}</b> traded</span>
         <span><b>{{ b.traders }}</b> trader{{ '' if b.traders == 1 else 's' }}</span>
         {% if b.state == 'open' %}<span>Closes <b>{{ b.m.closes_at|when }}</b></span>{% endif %}
@@ -122,7 +127,7 @@
     </div>
     {% endif %}
     {% if my_line_bets %}
-    <div class="card" id="my-line-bets">
+    <div class="card" id="my-line-bets" data-live-block>
       <h2>Your moving-line bets</h2>
       <p class="muted small">Cash-out values are what you'd get right now, after any late fee, and never more than your stake. Cashing out moves the line back, so your other bets on the same market are worth less afterwards. Lines are shown to 1 decimal place, but bets use the exact line.</p>
       <div class="table-scroll">
@@ -166,7 +171,7 @@
     {% endif %}
 
     {% if b.moving_line and all_line_bets %}
-    <div class="card" id="positions">
+    <div class="card" id="positions" data-live-block>
       <h2>Positions <span class="muted small">{{ all_line_bets|length }} bet{{ '' if all_line_bets|length == 1 else 's' }}</span></h2>
       <div class="table-scroll">
       <table class="table stack-mobile">
@@ -249,7 +254,7 @@
     {% endif %}
 
     {% if holders %}
-    <div class="card" id="positions">
+    <div class="card" id="positions" data-live-block>
       <h2>Positions <span class="muted small">{{ holder_count }} player{{ '' if holder_count == 1 else 's' }}</span></h2>
       {% for h in holders %}
       <details class="holder-group" {{ 'open' if loop.index <= 2 }}>
@@ -280,7 +285,7 @@
     </div>
     {% endif %}
 
-    <div class="card" id="trades">
+    <div class="card" id="trades" data-live-block>
       <div class="card-head"><h2>Recent trades</h2>{% if trades %}<a class="small" href="{{ url_for('activity', market=b.m.id) }}">All →</a>{% endif %}</div>
       {% if trades %}
       <ul class="trade-list">
@@ -374,7 +379,7 @@
       {% elif user %}
       <form method="post" action="{{ url_for('trade', mid=b.m.id) }}" id="trade-form"
             data-market="{{ b.m.id }}" data-quote="{{ url_for('quote') }}" data-entry-fee="{{ my_entry_fee }}" data-late-t="{{ late_t }}" data-snipe-rate="{{ LATE_SNIPE_RATE }}"
-            {% if b.moving_line %}data-moving-line="1" data-current-line="{{ b.moving_line.exact }}" data-line-unit="{{ b.moving_line.unit }}" data-line-step="{{ b.moving_line.step }}"{% endif %}>
+            {% if b.moving_line %}data-moving-line="1" data-current-line="{{ b.moving_line.exact }}" data-line-unit="{{ b.moving_line.unit }}" data-line-step="{{ b.moving_line.step }}" data-line-min="{{ b.moving_line.min if b.moving_line.min is not none else '' }}" data-line-max="{{ b.moving_line.max if b.moving_line.max is not none else '' }}"{% endif %}>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="action" value="buy">
         <input type="hidden" name="side" value="for">
@@ -443,7 +448,7 @@
             {% set paid_against = (my_positions|selectattr('outcome.id', 'equalto', o.id)|selectattr('side', 'equalto', 'against')|map(attribute='cost')|first) or 0 %}
             <label>
               <input type="radio" name="outcome_id" value="{{ o.id }}" data-held="{{ held }}" data-paid="{{ paid }}" data-held-against="{{ held_against }}" data-paid-against="{{ paid_against }}" data-price="{{ o.price }}" data-label="{{ o.label }}" {{ 'checked' if o.id == chosen }}>
-              <span><i style="background: {{ ocolor(b, loop.index0) }}"></i>{{ o.label }}<b data-opt-price>{% if b.binary %}{{ (o.price * 100)|round|int }}¢{% else %}Ⓜ{{ '%.2f'|format(o.price) }}{% endif %}</b></span>
+              <span><i style="background: {{ ocolor(b, loop.index0) }}"></i>{{ o.label }}<b data-opt-price>{% if b.moving_line %}{{ b.moving_line.text }}{% elif b.binary %}{{ (o.price * 100)|round|int }}¢{% else %}Ⓜ{{ '%.2f'|format(o.price) }}{% endif %}</b></span>
             </label>
           {% endfor %}
         </div>
@@ -757,13 +762,13 @@
 {% if b.state == 'open' %}
 <div class="bet-bar" id="bet-bar" hidden>
   {% if b.moving_line %}
-    <span class="bet-bar-text"><b>{{ b.moving_line.text }}</b>current line · 50/50</span>
-    <button type="button" class="price-btn yes" data-pick="{{ b.outcomes[0].id }}">Over <b>50¢</b></button>
-    <button type="button" class="price-btn no" data-pick="{{ b.outcomes[1].id }}">Under <b>50¢</b></button>
+    <span class="bet-bar-text"><b data-live-text="bar-line">{{ b.moving_line.text }}</b>current line · 50/50</span>
+    <button type="button" class="price-btn yes" data-pick="{{ b.outcomes[0].id }}">Over <b data-ml-lock="0">{{ b.moving_line.text }}</b></button>
+    <button type="button" class="price-btn no" data-pick="{{ b.outcomes[1].id }}">Under <b data-ml-lock="1">{{ b.moving_line.text }}</b></button>
   {% elif b.binary %}
     <span class="bet-bar-text"><b>{{ b.outcomes[0].price|pct }}</b>chance of {{ b.outcomes[0].label if b.ou else 'Yes' }}</span>
-    <button type="button" class="price-btn yes" data-pick="{{ b.outcomes[0].id }}">{{ 'Over' if b.ou else 'Yes' }} <b>{{ b.outcomes[0].price|cents_label }}</b></button>
-    <button type="button" class="price-btn no" data-pick="{{ b.outcomes[1].id }}">{{ 'Under' if b.ou else 'No' }} <b>{{ b.outcomes[1].price|cents_label }}</b></button>
+    <button type="button" class="price-btn yes" data-pick="{{ b.outcomes[0].id }}">{{ 'Over' if b.ou else 'Yes' }} <b data-live-text="bar-0">{{ b.outcomes[0].price|cents_label }}</b></button>
+    <button type="button" class="price-btn no" data-pick="{{ b.outcomes[1].id }}">{{ 'Under' if b.ou else 'No' }} <b data-live-text="bar-1">{{ b.outcomes[1].price|cents_label }}</b></button>
   {% else %}
     {% set lead = b.outcomes|sort(attribute='price', reverse=true)|first %}
     <span class="bet-bar-text"><b>{{ lead.price|pct }}</b>{{ lead.label }}</span>
@@ -774,6 +779,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script type="application/json" id="chart-history">{{ history|tojson }}</script>
 <script nonce="{{ csp_nonce() }}">
   drawChart(document.getElementById('chart'), {{ history|tojson }},
             {{ (['Line'] if b.moving_line else b.outcomes|map(attribute='label')|list)|tojson }},
@@ -785,5 +791,6 @@
   setupTradeForm(document.getElementById('trade-form'));
   setupPickers();
   setupBetBar();
+  setupLiveMarket();
 </script>
 {% endblock %}

@@ -400,3 +400,14 @@ def test_cash_out_shows_what_it_pays(env):
     # gross values add up to the net worth figure (net worth leaves out late fees, like normal markets)
     assert worth == pytest.approx(start + first["gross"] + q["gross"], abs=0.02)
     db.close()
+
+
+def test_market_page_has_live_hooks_and_lock_labels(env):
+    make_user("alice", 1000.0)
+    mid = make_ml_market(line=80.0, step=1.0, lo=0.0, hi=100.0)
+    login(env, "alice")
+    html = env.get(f"/market/{mid}").get_data(as_text=True)
+    assert 'data-live-state="open"' in html and 'id="chart-history"' in html
+    assert 'data-ml-lock="0"' in html and 'data-ml-lock="1"' in html  # buttons show the line you'd lock
+    assert 'data-line-min="0.0"' in html and 'data-line-max="100.0"' in html
+    assert "50¢" not in html  # moving lines are priced by the line, not a 50¢ price

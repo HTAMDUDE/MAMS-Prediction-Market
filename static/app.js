@@ -41,6 +41,7 @@ function tween(el, from, to, ms, format) {
 // `lineMode` ({unit}) renders raw line values (1 decimal) instead of 0-100% probabilities.
 function drawChart(el, history, allLabels, endTime, lines, tz, colors, lineMode) {
   if (!el || !history.length) return;
+  if (el._chartUpdate) { el._chartUpdate(history); return; }  // already drawn: just redraw with the new history
   const labels = allLabels.slice(0, lines || allLabels.length);
   const color = i => (colors && colors[i]) || `var(--c${i})`;
   const fmtLineVal = v => {
@@ -50,9 +51,13 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors, lineMode)
   };
   const L = lineMode ? 50 : 38, R = 10, T = 12, B = 26;
   let W = 640, H = 230;  // set from the element's width on each render so text stays 11px on phones
-  const all = history.map(h => ({ t: parseTime(h.t), p: h.p }));
-  const end = endTime ? parseTime(endTime) : wallNow(tz || 'America/New_York');
-  all.push({ t: Math.max(end, all[all.length - 1].t), p: all[all.length - 1].p });
+  let all, end;
+  const load = h => {
+    all = h.map(x => ({ t: parseTime(x.t), p: x.p }));
+    end = endTime ? parseTime(endTime) : wallNow(tz || 'America/New_York');
+    all.push({ t: Math.max(end, all[all.length - 1].t), p: all[all.length - 1].p });
+  };
+  load(history);
   const stepPriceAt = (pts, t) => {
     let cur = pts[0];
     for (const pt of pts) { if (pt.t <= t) cur = pt; else break; }
@@ -231,6 +236,7 @@ function drawChart(el, history, allLabels, endTime, lines, tz, colors, lineMode)
     render(+b.dataset.range);
   }));
   render(0);
+  el._chartUpdate = h => { load(h); render(current); };
   let lastW = el.clientWidth, resizeTimer;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
@@ -254,7 +260,7 @@ function setupTradeForm(form) {
   const outcomePick = form.querySelector('.outcome-pick');
   const valueField = form.querySelector('#value-field');
   const isMovingLine = form.dataset.movingLine === '1';
-  const curLineVal = parseFloat(form.dataset.currentLine);
+  const curLine = () => parseFloat(form.dataset.currentLine);  // exact line; live updates change it
   const lineUnit = form.dataset.lineUnit || '';
   const fmtLine = v => {
     const n = (Math.round(v * 10) / 10).toFixed(1).replace(/\.0$/, '');
@@ -312,6 +318,26 @@ function setupTradeForm(form) {
     });
   }
 
+  // Moving lines: show on the Over/Under buttons the line each side would lock at for the amount typed (the
+  // midpoint of the move the bet makes), so the number you click is the number you get. The server's quote,
+  // shown in the preview, is what counts; this uses the same formula.
+  function updateLockLabels() {
+    if (!isMovingLine) return;
+    const cur = curLine(), step = parseFloat(form.dataset.lineStep) || 0;
+    const lo = parseFloat(form.dataset.lineMin), hi = parseFloat(form.dataset.lineMax);
+    const clamp = x => Math.min(Number.isFinite(hi) ? hi : Infinity, Math.max(Number.isFinite(lo) ? lo : -Infinity, x));
+    const v = isBuy() && !isLimit() ? Math.max(0, parseFloat(valueInput.value) || 0) : 0;
+    const delta = step * v / 100;
+    const lock = sign => clamp((cur + clamp(cur + sign * delta)) / 2);
+    [1, -1].forEach((sign, i) => {
+      const text = fmtLine(lock(sign));
+      const radio = form.querySelectorAll('input[name=outcome_id]')[i];
+      const opt = radio && radio.parentElement.querySelector('[data-opt-price]');
+      if (opt) opt.textContent = text;
+      document.querySelectorAll(`[data-ml-lock="${i}"]`).forEach(el => { el.textContent = text; });
+    });
+  }
+
   function updateLimitHint() {
     if (!limitHint || !isLimit()) return;
     if (isMovingLine && targetLineInput) {
@@ -319,8 +345,8 @@ function setupTradeForm(form) {
       const tl = parseFloat(targetLineInput.value);
       const tTxt = Number.isFinite(tl) ? fmtLine(tl) : 'your target line';
       limitHint.textContent = isOver
-        ? `Activates when the line is at or below ${tTxt} (now ${fmtLine(curLineVal)}).`
-        : `Activates when the line is at or above ${tTxt} (now ${fmtLine(curLineVal)}).`;
+        ? `Activates when the line is at or below ${tTxt} (now ${fmtLine(curLine())}).`
+        : `Activates when the line is at or above ${tTxt} (now ${fmtLine(curLine())}).`;
       return;
     }
     const curPct = Math.round(currentPrice() * 100);
@@ -356,7 +382,7 @@ function setupTradeForm(form) {
       }
       const isOver = selected() === form.querySelectorAll('input[name=outcome_id]')[0];
       const tlRounded = Math.round(tl * 10) / 10;
-      const immediate = isOver ? curLineVal <= tlRounded + 1e-9 : curLineVal >= tlRounded - 1e-9;
+      const immediate = isOver ? curLine() <= tlRounded + 1e-9 : curLine() >= tlRounded - 1e-9;
       const sideTitle = isOver ? 'Over' : 'Under';
       const cond = isOver ? '≤' : '≥';
       const warn = v + entryFee > balance
@@ -364,7 +390,7 @@ function setupTradeForm(form) {
         : '';
       setPreview(
         row('Order type', immediate ? 'Limit bet (fills now up to target line)' : 'Limit bet (open until triggered)') +
-        row('Trigger line', `${cond} ${escapeHtml(fmtLine(tlRounded))} (now ${escapeHtml(fmtLine(curLineVal))})`) +
+        row('Trigger line', `${cond} ${escapeHtml(fmtLine(tlRounded))} (now ${escapeHtml(fmtLine(curLine()))})`) +
         row('Stake (50/50)', money(v)) +
         row('Pays if right', money(v * 2), 'up') +
         (entryFee ? row('Entry fee (on first fill)', money(entryFee)) : '') +
@@ -484,8 +510,8 @@ function setupTradeForm(form) {
       }
       if (targetLineInput) {
         targetLineInput.required = !mlSelling && isLimit();
-        if (!mlSelling && isLimit() && !targetLineInput.value && Number.isFinite(curLineVal)) {
-          targetLineInput.value = curLineVal;
+        if (!mlSelling && isLimit() && !targetLineInput.value && Number.isFinite(curLine())) {
+          targetLineInput.value = curLine();
         }
       }
     }
@@ -529,6 +555,7 @@ function setupTradeForm(form) {
   };
 
   function requestQuote() {
+    updateLockLabels();
     if (isLimit()) { renderLimitPreview(); return; }
     clearTimeout(timer);
     if (ctrl) ctrl.abort();  // drop any quote still in flight
@@ -695,6 +722,14 @@ function setupTradeForm(form) {
   if (targetLineInput) targetLineInput.addEventListener('input', renderLimitPreview);
   if (mlSellBet) mlSellBet.addEventListener('change', renderMovingLineSellPreview);
   valueInput.addEventListener('input', requestQuote);
+  // the page refreshed its numbers (setupLiveMarket): redo the labels and the quote with the new line or prices
+  form.addEventListener('live-update', () => {
+    updateOptionPrices();
+    updateLockLabels();
+    if (isMovingLine && !isBuy()) renderMovingLineSellPreview();
+    else if (isLimit()) renderLimitPreview();
+    else if (parseFloat(valueInput.value) > 0) requestQuote();
+  });
   maxBtn.addEventListener('click', () => {
     valueInput.value = isBuy() ? maxBuy() : floor6(held());
     requestQuote();
@@ -705,6 +740,66 @@ function setupTradeForm(form) {
     requestQuote();
   }));
   refresh();
+  updateLockLabels();
+}
+
+// Keep an open market page up to date without reloading it: every few seconds fetch the page again and copy over
+// what changed — prices or the line, the stats, your bets, positions and recent trades — then let the order ticket
+// re-quote. Anything you're typing stays put. Pauses while the tab is hidden or a dialog is open; reloads the page
+// once betting closes or the market resolves.
+function setupLiveMarket(intervalMs = 5000) {
+  const head = document.querySelector('[data-live-state]');
+  if (!head || head.dataset.liveState !== 'open') return;
+  let busy = false;
+  const typing = el => el && el.contains(document.activeElement) && document.activeElement !== document.body;
+  async function tick() {
+    if (busy || document.hidden || document.querySelector('dialog[open]')) return;
+    busy = true;
+    try {
+      const r = await fetch(location.pathname + location.search, { headers: { 'X-Live': '1' }, credentials: 'same-origin' });
+      if (!r.ok) return;
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const freshHead = doc.querySelector('[data-live-state]');
+      if (!freshHead) return;
+      if (freshHead.dataset.liveState !== 'open') {  // betting closed or the market resolved
+        if (!typing(document.getElementById('trade-form'))) location.reload();
+        return;
+      }
+      doc.querySelectorAll('[data-live-text]').forEach(el => {
+        const mine = document.querySelector(`[data-live-text="${el.dataset.liveText}"]`);
+        if (mine && mine.innerHTML !== el.innerHTML) mine.innerHTML = el.innerHTML;
+      });
+      doc.querySelectorAll('[data-live-block][id]').forEach(el => {
+        const mine = document.getElementById(el.id);
+        if (mine && !typing(mine) && mine.innerHTML !== el.innerHTML) mine.innerHTML = el.innerHTML;
+      });
+      const chart = document.getElementById('chart'), freshHist = doc.getElementById('chart-history');
+      const myHist = document.getElementById('chart-history');
+      if (freshHist && myHist && freshHist.textContent !== myHist.textContent) {
+        myHist.textContent = freshHist.textContent;
+        if (chart) drawChart(chart, JSON.parse(freshHist.textContent));
+        else if (!typing(document.getElementById('trade-form'))) { location.reload(); return; }  // first trade: chart appears
+      }
+      const form = document.getElementById('trade-form'), fresh = doc.getElementById('trade-form');
+      if (form && fresh) {
+        if (fresh.dataset.currentLine) form.dataset.currentLine = fresh.dataset.currentLine;
+        fresh.querySelectorAll('input[name=outcome_id]').forEach(fr => {
+          const mine = form.querySelector(`input[name=outcome_id][value="${fr.value}"]`);
+          if (mine) mine.dataset.price = fr.dataset.price;
+        });
+        const sel = form.querySelector('#ml-sell-bet'), freshSel = fresh.querySelector('#ml-sell-bet');
+        if (sel && freshSel && !typing(sel)) {
+          const keep = sel.value;
+          sel.innerHTML = freshSel.innerHTML;
+          if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+        }
+        form.dispatchEvent(new CustomEvent('live-update'));
+      }
+    } catch (e) { /* offline or the server hiccuped: try again next time */ }
+    finally { busy = false; }
+  }
+  setInterval(tick, intervalMs);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 }
 
 // Outcome buttons on the market page (Yes/No, "Buy 42¢", the phone bet bar): pick that outcome in the order
