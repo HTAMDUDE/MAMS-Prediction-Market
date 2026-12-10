@@ -191,8 +191,6 @@ main.wrap { padding-top: 8px; padding-bottom: 48px; }
   transition: transform var(--t2) var(--spring);
 }
 .avatar:hover { transform: scale(1.06); }
-.user-menu summary.avatar { position: relative; }
-.avatar-badge { position: absolute; top: -4px; right: -6px; }
 .avatar.sm { width: 28px; height: 28px; font-size: .75rem; background: var(--surface-3); color: var(--ink-2); }
 .menu-pop {
   position: absolute; right: 0; top: calc(100% + 8px); min-width: 220px; padding: 6px; z-index: 40;
