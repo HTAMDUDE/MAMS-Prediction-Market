@@ -5106,7 +5106,8 @@ def index():
     spotlight = [b for b in live if b["m"]["featured"]][:5]
     return render_template("index.html", markets=markets, visible=visible, status=status, cat=cat,
                            tabs=STATUS_TABS, movers=movers[:8], spotlight=spotlight,
-                           starred_ids=starred_ids, default_view=(status == "open" and not cat))
+                           starred_ids=starred_ids, default_view=(status == "open" and not cat),
+                           bracket=featured_bracket(db, g.user))
 
 
 @app.post("/market/<int:mid>/star")
@@ -10507,6 +10508,26 @@ def bracket_view(br, picks, results, show_picks=True):
             "hit": result is not None and pick == result if show_picks else None,
         })
     return rounds
+
+
+def featured_bracket(db, user):
+    """The bracket to show on the Markets page: one still open for picks (locking soonest), else one being played
+    (newest). None when no bracket is running."""
+    rows = db.execute("SELECT b.*, (SELECT COUNT(*) FROM bracket_entries e WHERE e.bracket_id = b.id) AS entries "
+                      "FROM brackets b WHERE b.status = 'open' ORDER BY b.locks_at").fetchall()
+    if not rows:
+        return None
+    open_rows = [r for r in rows if not bracket_locked(r)]
+    br = open_rows[0] if open_rows else max(rows, key=lambda r: r["id"])
+    entry = None
+    if user:
+        entry = db.execute("SELECT * FROM bracket_entries WHERE bracket_id = ? AND user_id = ?",
+                           (br["id"], user["id"])).fetchone()
+    games = bracket_games(br)
+    return {"b": br, "locked": bracket_locked(br), "teams": len(json.loads(br["teams"])), "entry": entry,
+            "decided": len(bracket_results(br)), "playable": len(brackets.playable(games)),
+            "leader": (bracket_standings(db, br["id"]) or [None])[0] if bracket_locked(br) else None,
+            "more": len(rows) - 1}
 
 
 @app.get("/brackets")

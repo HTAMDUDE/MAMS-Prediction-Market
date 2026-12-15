@@ -24,6 +24,40 @@
 </section>
 {% endif %}
 
+{% if bracket %}{% set fb = bracket.b %}
+<section class="bracket-feature card" data-default-only aria-label="Featured bracket" {{ '' if default_view else 'hidden' }}>
+  <div class="bracket-feature-main">
+    <div class="card-meta">
+      <span class="meta-left"><span class="featured">🏆 Bracket challenge</span>
+        {% if not bracket.locked %}<span class="tag tag-open">Open for picks</span>{% else %}<span class="tag">In progress</span>{% endif %}</span>
+      {% if not bracket.locked %}<span class="closes" title="Picks lock {{ fb.locks_at|when }}">locks {{ fb.locks_at|until }}</span>{% endif %}
+    </div>
+    <h2><a href="{{ url_for('bracket_page', bid=fb.id) }}">{{ fb.title }}</a></h2>
+    <p class="muted small">
+      {{ bracket.teams }} teams · {{ fb.entries }} bracket{{ '' if fb.entries == 1 else 's' }} entered
+      {%- if bracket.locked %} · {{ bracket.decided }} of {{ bracket.playable }} games decided
+        {%- if bracket.leader and bracket.leader.correct %} · leader: <b>{{ bracket.leader.username }}</b> ({{ bracket.leader.correct }} right){% endif %}{% endif %}
+    </p>
+    <div class="bracket-feature-money">
+      {% if fb.pick_reward %}<span><b>Ⓜ{{ fb.pick_reward|money }}</b> per correct pick</span>{% endif %}
+      {% if fb.prize1 %}<span>Top 3 win <b>Ⓜ{{ fb.prize1|money }}</b>{% if fb.prize2 %} / Ⓜ{{ fb.prize2|money }}{% endif %}{% if fb.prize3 %} / Ⓜ{{ fb.prize3|money }}{% endif %}</span>{% endif %}
+      <span>{% if fb.entry_fee %}Entry Ⓜ{{ fb.entry_fee|money }}{% else %}Free to enter{% endif %}</span>
+    </div>
+  </div>
+  <div class="bracket-feature-cta">
+    {% if bracket.entry %}
+      <span class="small up">✓ You're in{% if bracket.locked %} · {{ bracket.entry.correct }} right, Ⓜ{{ bracket.entry.earned|money }} earned{% endif %}</span>
+      <a class="btn btn-ghost" href="{{ url_for('bracket_page', bid=fb.id) }}">{{ 'Edit your picks' if not bracket.locked else 'See your bracket' }}</a>
+    {% elif not bracket.locked %}
+      <a class="btn" href="{{ url_for('bracket_page', bid=fb.id) if user else url_for('login', next=url_for('bracket_page', bid=fb.id)) }}">Fill out your bracket</a>
+    {% else %}
+      <a class="btn btn-ghost" href="{{ url_for('bracket_page', bid=fb.id) }}">See the standings</a>
+    {% endif %}
+    {% if bracket.more %}<a class="small" href="{{ url_for('brackets_page') }}">{{ bracket.more }} more bracket{{ '' if bracket.more == 1 else 's' }} →</a>{% endif %}
+  </div>
+</section>
+{% endif %}
+
 {% if spotlight %}
 <section class="spotlight" data-default-only aria-label="Featured markets" {{ '' if default_view else 'hidden' }}>
   <div class="spot-track" id="spot-track">

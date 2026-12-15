@@ -291,3 +291,26 @@ def test_deleting_an_account_with_a_bracket(env):
     assert db.execute("SELECT COUNT(*) FROM bracket_entries").fetchone()[0] == 0
     assert db.execute("SELECT created_by FROM brackets").fetchone()[0] is None
     db.close()
+
+
+def test_markets_page_features_the_running_bracket(env):
+    admin = make_user("boss", is_admin=1)
+    alice = make_user("alice")
+    assert "bracket-feature" not in env.get("/").get_data(as_text=True)
+    db = appmod.connect()
+    bid = new_bracket(db, admin)
+    db.close()
+    home = env.get("/").get_data(as_text=True)
+    assert "bracket-feature" in home and "Playoffs" in home and "Fill out your bracket" in home
+    login(env, "alice")
+    db = appmod.connect()
+    appmod.save_bracket_picks(db, alice, bid, {0: 0, 1: 1, 2: 0})
+    lock(db, bid)
+    appmod.set_bracket_result(db, bid, 0, 0)
+    db.close()
+    home = env.get("/").get_data(as_text=True)
+    assert "You're in" in home and "1 right" in home and "leader: <b>alice</b>" in home
+    db = appmod.connect()
+    appmod.cancel_bracket(db, bid)
+    db.close()
+    assert "bracket-feature" not in env.get("/").get_data(as_text=True)
