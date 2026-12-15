@@ -986,9 +986,13 @@ def liquidate_line_bets(m, bets, net_cash_in=None):
     rem_cash = net_cash_in
     while left:
         quotes = []
+        side_total = {}
         for b in left:
-            other = sum(float(x["stake"]) for x in left if x is not b and x["side"] == b["side"])
-            quotes.append((quote_moving_line_cashout(state, b, own_other_stake=other, net_cash_in=rem_cash), b))
+            side_total[b["side"]] = side_total.get(b["side"], 0.0) + float(b["stake"])
+        for b in left:
+            other = side_total[b["side"]] - float(b["stake"])
+            quotes.append((quote_moving_line_cashout(state, b, own_other_stake=other, net_cash_in=rem_cash,
+                                                     with_late=False), b))
         q, best = max(quotes, key=lambda x: x[0]["gross"])
         total += q["gross"]
         if rem_cash is not None:
@@ -998,7 +1002,7 @@ def liquidate_line_bets(m, bets, net_cash_in=None):
     return cents(total)
 
 
-def quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=0.0, net_cash_in=None):
+def quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=0.0, net_cash_in=None, with_late=True):
     """Formula-based early cash-out value for an open Moving-Line bet.
     Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint.
     Allows legitimate early profit when OTHER traders move the line in your favor, while staying
@@ -1033,7 +1037,8 @@ def quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=0.0, net_c
         gross = floor_cents(stake + min(profit_self, profit_cap))
     if net_cash_in is not None:
         gross = min(gross, floor_cents(max(0.0, float(net_cash_in))))
-    late = min(late_fee(2.0 * stake, p_win, late_multiplier(m), buy=False), gross) if (move_line and gross >= 0.01) else 0.0
+    late = (min(late_fee(2.0 * stake, p_win, late_multiplier(m), buy=False), gross)
+            if (with_late and move_line and gross >= 0.01) else 0.0)
     return {"gross": gross, "late": late, "net": cents(gross - late), "p_win": p_win, "new_line": new_line}
 
 
@@ -1527,13 +1532,59 @@ def open_book_values(db, user_id=None):
     return _open_book_values(db, user_id)
 
 
+MARKET_BOOK_TTL = 300  # seconds; a safety net, as a market's entry is redone as soon as anything in it changes
+_market_books = {}  # (DB_PATH, market_id) -> (version, time cached, {user_id: value})
+
+
 def _open_book_values(db, user_id):
-    mine, args = ("", ()) if user_id is None else (" AND p.user_id = ?", (user_id,))
     open_rows = db.execute(
         "SELECT id, b, ou_line, line_step, line_min, line_max, closes_at FROM markets WHERE status = 'open'"
     ).fetchall()
     if not open_rows:
         return {}
+    if user_id is not None:
+        return _value_books(db, open_rows, user_id)
+    # Everyone's values, market by market: a trade only changes its own market, so only markets whose trades,
+    # shares, line or open bets changed since last time are valued again.
+    trades_v = {r[0]: (r[1], r[2]) for r in db.execute(
+        "SELECT market_id, MAX(id), COUNT(*) FROM trades WHERE market_id IN "
+        "(SELECT id FROM markets WHERE status = 'open') GROUP BY market_id")}
+    shares_v = {}
+    for r in db.execute("SELECT o.market_id, GROUP_CONCAT(o.shares) FROM outcomes o JOIN markets m ON m.id = o.market_id "
+                        "WHERE m.status = 'open' GROUP BY o.market_id"):
+        shares_v[r[0]] = r[1]
+    bets_v = {r[0]: (r[1], r[2]) for r in db.execute(
+        "SELECT market_id, COUNT(*), ROUND(SUM(stake), 2) FROM line_bets WHERE status = 'open' GROUP BY market_id")}
+    now, result, stale, versions = time.time(), {}, [], {}
+    with _net_worth_lock:
+        for m in open_rows:
+            mid = m["id"]
+            versions[mid] = (trades_v.get(mid), shares_v.get(mid), bets_v.get(mid), m["b"], m["ou_line"],
+                             m["line_step"], m["line_min"], m["line_max"])
+            hit = _market_books.get((DB_PATH, mid))
+            if hit and hit[0] == versions[mid] and now - hit[1] < MARKET_BOOK_TTL:
+                for uid, value in hit[2].items():
+                    result.setdefault(uid, {})[mid] = value
+            else:
+                stale.append(m)
+    if stale:
+        fresh = _value_books(db, stale, None)
+        per_market = {m["id"]: {} for m in stale}
+        for uid, values in fresh.items():
+            for mid, value in values.items():
+                per_market[mid][uid] = value
+                result.setdefault(uid, {})[mid] = value
+        with _net_worth_lock:
+            if len(_market_books) > 5000:
+                _market_books.clear()
+            for mid, values in per_market.items():
+                _market_books[(DB_PATH, mid)] = (versions[mid], now, values)
+    return result
+
+
+def _value_books(db, open_rows, user_id):
+    """open_book_values() for the markets in open_rows (all open), for one player or (user_id None) everyone."""
+    mine, args = ("", ()) if user_id is None else (" AND p.user_id = ?", (user_id,))
     ml_markets = {m["id"]: m for m in open_rows if is_moving_line(m)}
     lmsr_rows = [m for m in open_rows if not is_moving_line(m)]
     result = {}
@@ -1548,21 +1599,25 @@ def _open_book_values(db, user_id):
             outs = outs_by_mid[m["id"]]
             markets[m["id"]] = (m["b"], [o["shares"] for o in outs], {o["id"]: i for i, o in enumerate(outs)})
         holdings = {}  # (user_id, market_id) -> effective share vector (for_j + sum_{k!=j} against_k)
-        for p in db.execute("SELECT p.user_id, p.outcome_id, p.side, p.shares, o.market_id FROM positions p "
-                            "JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0" + mine, args):
-            if p["market_id"] in markets:
-                b, q, index = markets[p["market_id"]]
-                vec = holdings.setdefault((p["user_id"], p["market_id"]), [0.0] * len(q))
-                pos_idx = index[p["outcome_id"]]
-                if p["side"] == "against":
-                    for k in range(len(q)):
-                        if k != pos_idx:
-                            vec[k] += p["shares"]
-                else:
-                    vec[pos_idx] += p["shares"]
+        for uid, outcome_id, side, shares, mid in db.execute(
+                f"SELECT p.user_id, p.outcome_id, p.side, p.shares, o.market_id FROM positions p "
+                f"JOIN outcomes o ON o.id = p.outcome_id WHERE p.shares > 0 AND o.market_id IN ({ph})" + mine,
+                mids + list(args)).fetchall():
+            b, q, index = markets[mid]
+            vec = holdings.get((uid, mid))
+            if vec is None:
+                vec = holdings[(uid, mid)] = [0.0] * len(q)
+            pos_idx = index[outcome_id]
+            if side == "against":
+                for k in range(len(q)):
+                    if k != pos_idx:
+                        vec[k] += shares
+            else:
+                vec[pos_idx] += shares
+        base_cost = {mid: lmsr.cost(q, b) for mid, (b, q, _) in markets.items()}  # the same for every holder
         for (uid, mid), h in holdings.items():
             b, q, _ = markets[mid]
-            result.setdefault(uid, {})[mid] = lmsr.liquidation_value(q, b, h)
+            result.setdefault(uid, {})[mid] = base_cost[mid] - lmsr.cost([x - y for x, y in zip(q, h)], b)
     if ml_markets:
         mids = list(ml_markets.keys())
         ph = ",".join("?" * len(mids))
@@ -1611,7 +1666,8 @@ def net_worths(db):
 def _compute_net_worths(db):
     worth = {u["id"]: u["balance"] for u in db.execute("SELECT id, balance FROM users")}
     for uid, per_market in open_book_values(db).items():
-        worth[uid] += sum(per_market.values())
+        if uid in worth:  # (a cached value can outlive a deleted account by a moment)
+            worth[uid] += sum(per_market.values())
     # loans: money held in an offer is still the lender's; on a running loan the lender is owed what the
     # borrower owes
     for l in db.execute("SELECT lender_id, borrower_id, principal, owed, status FROM loans "
