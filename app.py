@@ -4697,8 +4697,9 @@ def customize_profile():
 
 def user_worth_history(db, user_id, current_worth, points=100):
     """Build a downsampled net-worth/balance series [{"t": ..., "p": [val]}] for a player's chart."""
+    # very old activity rows (from before balances were recorded) have no balance_after: skip them
     rows = db.execute(
-        "SELECT created_at, balance_after FROM activity WHERE user_id = ? ORDER BY id",
+        "SELECT created_at, balance_after FROM activity WHERE user_id = ? AND balance_after IS NOT NULL ORDER BY id",
         (user_id,),
     ).fetchall()
     series = [(r["created_at"], round(float(r["balance_after"]), 2)) for r in rows]

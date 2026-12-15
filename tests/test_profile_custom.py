@@ -111,3 +111,16 @@ def test_harder_achievements_degenerate_name_colors_and_public_profile(env):
     assert ru.status_code == 200
     uhtml = ru.get_data(as_text=True)
     assert "worth-chart" in uhtml and "Degenerate" in uhtml and "nc-invisible" in uhtml and "Net worth history" in uhtml
+
+
+def test_profile_of_an_account_with_pre_ledger_activity_loads(env):
+    uid = make_user("oldtimer")
+    db = appmod.connect()
+    db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (uid,))
+    # rows from before balance_after was recorded
+    db.execute("INSERT INTO activity (user_id, kind, amount, balance_after, created_at) VALUES (?, 'admin', 5, NULL, ?)",
+               (uid, appmod.now_str()))
+    db.commit()
+    db.close()
+    r = env.get("/u/oldtimer")
+    assert r.status_code == 200 and "oldtimer" in r.get_data(as_text=True)
