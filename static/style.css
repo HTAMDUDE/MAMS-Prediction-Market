@@ -1561,3 +1561,45 @@ dialog h2 { margin-top: 0; font-size: 1.15rem; }
 .stat-list { display: flex; flex-direction: column; gap: 8px; }
 .stat-list > div { display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 .stat-list > div:last-child { border-bottom: 0; padding-bottom: 0; }
+
+/* ---------------------------------------------------------------- brackets */
+.bracket-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.bracket-card { display: block; color: inherit; text-decoration: none; margin: 0; }
+.bracket-card:hover { border-color: var(--line-strong); }
+.bracket-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.bracket-card h2 { font-size: 1.05rem; margin: 0 0 4px; }
+.bracket-card-money { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
+.tag-open { background: var(--yes-tint); color: var(--yes-strong); }
+.bracket-form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 0 14px; }
+.bracket-head-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 16px; margin-bottom: 10px; }
+.bracket-head-stats > div { display: flex; flex-direction: column; gap: 2px; }
+
+.bracket-scroll { overflow-x: auto; padding-bottom: 8px; margin-bottom: 16px; -webkit-overflow-scrolling: touch; }
+.bracket { display: grid; grid-template-columns: repeat(var(--rounds), minmax(190px, 1fr)); gap: 14px; min-width: min-content; }
+.bk-round { display: flex; flex-direction: column; }
+.bk-round-name { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+/* each round's games spread out so a game sits level with the two games feeding it */
+.bk-games { display: flex; flex-direction: column; justify-content: space-around; flex: 1; gap: 10px; }
+.bk-game { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+.bk-game.hit { border-color: var(--yes); }
+.bk-game.miss { border-color: color-mix(in srgb, var(--no) 50%, var(--line)); }
+.bk-bye { opacity: .75; }
+.bk-team { display: flex; align-items: center; gap: 8px; padding: 7px 10px; min-height: 36px; font-size: .9rem; }
+.bk-team + .bk-team { border-top: 1px solid var(--line); }
+label.bk-team { cursor: pointer; }
+label.bk-team:has(input:disabled) { cursor: default; color: var(--faint); }
+label.bk-team:has(input:checked) { background: var(--yes-tint); font-weight: 650; }
+.bk-team input { margin: 0; accent-color: var(--yes); }
+.bk-seed { min-width: 1.4em; color: var(--faint); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.bk-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bk-team.won { font-weight: 700; }
+.bk-team.won::after { content: "✓"; color: var(--yes); }
+.bk-team.picked { background: var(--surface-2); }
+.bk-game.hit .bk-team.picked { background: var(--yes-tint); }
+.bk-pick { padding: 4px 10px 6px; border-top: 1px dashed var(--line); }
+.bk-admin { margin: 0; }
+.bk-game > .bk-admin { padding: 4px 10px 6px; border-top: 1px dashed var(--line); }
+.bk-admin .btn { padding: 2px 8px; font-size: .75rem; }
+.bracket-save { position: sticky; bottom: 0; display: flex; align-items: center; gap: 12px; padding: 10px 0; margin-bottom: 16px;
+  background: linear-gradient(transparent, var(--canvas) 30%); }
+tr.me td { background: color-mix(in srgb, var(--brand) 8%, transparent); }

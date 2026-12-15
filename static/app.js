@@ -2008,3 +2008,41 @@ function updateCasinoBalance(from, to, slotsCash) {
     });
   }
 })();
+
+// Bracket picks: choosing a winner sends that team into its next game; changing an earlier pick clears later picks
+// that depended on it. The server checks the same rules when the bracket is saved (brackets.clean_picks).
+(function setupBracket() {
+  const form = document.querySelector('[data-bracket-form]');
+  const dataEl = document.getElementById('bracket-data');
+  if (!form || !dataEl) return;
+  const data = JSON.parse(dataEl.textContent);
+  const progress = form.querySelector('[data-bracket-progress]');
+  const picked = gid => {
+    const g = data.games[gid];
+    if (g.bye !== null) return g.bye;
+    const r = form.querySelector(`input[name="g${gid}"]:checked`);
+    return r && r.value !== '' ? Number(r.value) : null;
+  };
+  function refresh() {
+    let made = 0, total = 0;
+    data.games.forEach(g => {
+      if (g.bye !== null) return;
+      total++;
+      const teams = g.feed ? g.feed.map(picked) : g.teams;
+      [0, 1].forEach(k => {
+        const input = form.querySelector(`input[name="g${g.id}"][data-k="${k}"]`);
+        if (!input) return;
+        const t = teams[k], label = input.closest('label');
+        const want = t === null ? '' : String(t);
+        if (input.value !== want) { input.checked = false; input.value = want; }
+        input.disabled = t === null;
+        label.querySelector('.bk-seed').textContent = t === null ? '' : t + 1;
+        label.querySelector('.bk-name').textContent = t === null ? 'TBD' : data.teams[t];
+      });
+      if (picked(g.id) !== null) made++;
+    });
+    if (progress) progress.textContent = `${made} of ${total} games picked`;
+  }
+  form.addEventListener('change', e => { if (e.target.matches('input[type=radio]')) refresh(); });
+  refresh();
+})();

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Brackets · MAMS Prediction Market{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Brackets</h1>
+    <p class="muted">Pick the winner of every game before the bracket locks. Each correct pick pays a reward as soon as
+      the result is in, and the three best brackets win prizes at the end.</p>
+  </div>
+</div>
+
+{% if items %}
+<div class="bracket-list">
+  {% for it in items %}{% set b = it.b %}
+  <a class="card bracket-card" href="{{ url_for('bracket_page', bid=b.id) }}">
+    <div class="bracket-card-top">
+      <h2>{{ b.title }}</h2>
+      {% if b.status == 'finished' %}<span class="tag">Finished</span>
+      {% elif b.status == 'cancelled' %}<span class="tag">Cancelled</span>
+      {% elif it.locked %}<span class="tag">In progress</span>
+      {% else %}<span class="tag tag-open">Open for picks</span>{% endif %}
+    </div>
+    <div class="muted small">
+      {{ it.teams }} teams · {{ b.entries }} bracket{{ '' if b.entries == 1 else 's' }}
+      {% if b.status == 'open' and not it.locked %}· locks {{ b.locks_at|when }} ({{ b.locks_at|until }}){% endif %}
+    </div>
+    <div class="bracket-card-money small">
+      {% if b.pick_reward %}<span>Ⓜ{{ b.pick_reward|money }} per correct pick</span>{% endif %}
+      {% if b.prize1 %}<span>Prizes Ⓜ{{ b.prize1|money }}{% if b.prize2 %} / Ⓜ{{ b.prize2|money }}{% endif %}{% if b.prize3 %} / Ⓜ{{ b.prize3|money }}{% endif %}</span>{% endif %}
+      <span>{% if b.entry_fee %}Entry Ⓜ{{ b.entry_fee|money }}{% else %}Free to enter{% endif %}</span>
+    </div>
+    {% if it.entered %}<div class="small up">✓ You're in</div>{% endif %}
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card"><p class="muted">No brackets yet.{% if user and user.is_admin %} Make the first one below.{% endif %}</p></div>
+{% endif %}
+
+{% if user and user.is_admin %}
+<div class="card" id="new">
+  <h2>New bracket <span class="muted small">admins only</span></h2>
+  <form method="post" action="{{ url_for('bracket_create') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label class="field"><span>Title</span>
+      <input name="title" maxlength="120" required placeholder="e.g. Fantasy Football Playoffs 2026"></label>
+    <label class="field"><span>Description <em class="muted">(optional)</em></span>
+      <textarea name="description" maxlength="1000" rows="2" placeholder="Where results come from, when games are played…"></textarea></label>
+    <label class="field"><span>Teams, one per line, best seed first</span>
+      <textarea name="teams" rows="8" required placeholder="Team Kaushik&#10;Team Lucca&#10;Team Pranav&#10;…"></textarea>
+      <span class="muted small">2 to 64 teams. If the number isn't 2, 4, 8, 16, 32 or 64, the top seeds get first-round byes
+        (6 teams: seeds 1 and 2 skip round 1).</span></label>
+    <div class="bracket-form-grid">
+      <label class="field"><span>Picks lock at</span>
+        <input type="datetime-local" name="locks_at" required value="{{ locks_default }}"></label>
+      <label class="field"><span>Entry fee <em class="muted">(to the lottery pot)</em></span>
+        <input name="entry_fee" inputmode="decimal" value="0"></label>
+      <label class="field"><span>Reward per correct pick</span>
+        <input name="pick_reward" inputmode="decimal" value="10"></label>
+      <label class="field"><span>1st place prize</span>
+        <input name="prize1" inputmode="decimal" value="300"></label>
+      <label class="field"><span>2nd place prize</span>
+        <input name="prize2" inputmode="decimal" value="150"></label>
+      <label class="field"><span>3rd place prize</span>
+        <input name="prize3" inputmode="decimal" value="75"></label>
+    </div>
+    <p class="muted small">Rewards and prizes are new {{ CURRENCY }} paid by the site. A free bracket rewards every
+      account that enters, so an entry fee (or modest rewards) keeps alt accounts from farming it.</p>
+    <button class="btn">Create bracket</button>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

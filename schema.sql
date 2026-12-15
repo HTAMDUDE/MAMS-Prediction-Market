@@ -470,3 +470,40 @@ CREATE INDEX IF NOT EXISTS idx_market_stars_user ON market_stars(user_id, create
 -- Composite indexes for frequent hot-path lookups.
 CREATE INDEX IF NOT EXISTS idx_lottery_tickets_draw_status ON lottery_tickets(draw_id, status);
 CREATE INDEX IF NOT EXISTS idx_casino_games_user_game_status ON casino_games(user_id, game, status);
+
+-- Bracket challenges (March Madness style), created by admins. Players fill in one bracket each before it locks;
+-- every correct pick pays pick_reward as soon as the result is entered, and the top 3 brackets get prize1..3.
+CREATE TABLE IF NOT EXISTS brackets (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    teams        TEXT NOT NULL,                  -- JSON list of team names, best seed first
+    entry_fee    REAL NOT NULL DEFAULT 0,        -- paid into the weekly lottery pot
+    pick_reward  REAL NOT NULL DEFAULT 0,
+    prize1       REAL NOT NULL DEFAULT 0,
+    prize2       REAL NOT NULL DEFAULT 0,
+    prize3       REAL NOT NULL DEFAULT 0,
+    locks_at     TEXT NOT NULL,
+    results      TEXT NOT NULL DEFAULT '{}',     -- JSON {game number: winning team index}
+    status       TEXT NOT NULL DEFAULT 'open',   -- open | finished | cancelled
+    created_by   INTEGER REFERENCES users(id),
+    created_at   TEXT NOT NULL,
+    finished_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS bracket_entries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bracket_id  INTEGER NOT NULL REFERENCES brackets(id),
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    picks       TEXT NOT NULL DEFAULT '{}',      -- JSON {game number: team index}
+    correct     INTEGER NOT NULL DEFAULT 0,
+    points      INTEGER NOT NULL DEFAULT 0,
+    earned      REAL NOT NULL DEFAULT 0,         -- pick rewards paid so far
+    fee_paid    REAL NOT NULL DEFAULT 0,
+    prize       REAL NOT NULL DEFAULT 0,
+    place       INTEGER,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE (bracket_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bracket_entries_user ON bracket_entries(user_id);
+CREATE INDEX IF NOT EXISTS idx_brackets_status ON brackets(status);

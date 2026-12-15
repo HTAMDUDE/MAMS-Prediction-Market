@@ -30,6 +30,7 @@ from flask import (Flask, abort, flash, g, jsonify, make_response, redirect, ren
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import brackets
 import casino
 import credit
 import eventlog
@@ -3799,6 +3800,10 @@ AUDIT_ACTIONS = {
     "lottery.adjust_pot": "Adjusted the weekly lottery pot",
     "lottery.cancel_ticket": "Cancelled and refunded a lottery ticket",
     "lottery.draw_early": "Ran the weekly lottery draw early",
+    "bracket.create": "Created a bracket",
+    "bracket.result": "Entered a bracket result",
+    "bracket.undo": "Took back a bracket result",
+    "bracket.cancel": "Cancelled a bracket",
 }
 
 
@@ -3882,6 +3887,7 @@ def inject_globals():
             "big_win_banner": active_big_win_banner(get_db()),
             "winter_theme_on": winter_theme_enabled(get_db()),
             "casino_on": casino_enabled(get_db()),
+            "brackets_on": get_db().execute("SELECT 1 FROM brackets WHERE status = 'open' LIMIT 1").fetchone() is not None,
             "celebrate": session.pop("celebrate", None),
             "owner_id": g.get("owner_id"), "is_owner": is_owner(),
             "CURRENCY": CURRENCY, "DAILY_BONUS": DAILY_BONUS, "CATEGORIES": CATEGORIES,
@@ -5803,7 +5809,7 @@ ACTIVITY_FILTERS = {
     "trades": ("buy", "sell"),
     "results": ("payout", "loss", "refund"),
     "fees": ("fee", "earning"),
-    "other": ("signup", "bonus", "admin", "loan", "lottery", "casino"),
+    "other": ("signup", "bonus", "admin", "loan", "lottery", "casino", "bracket"),
 }
 
 
@@ -9230,7 +9236,8 @@ def delete_account(db, user_id):
         for r in db.execute("SELECT DISTINCT market_id FROM trades WHERE user_id = ? ORDER BY market_id",
                             (user_id,)).fetchall():
             reversed_total += refund_user_in_market(db, user_id, r["market_id"], "Refund (account deleted)")
-        for table in ("market_stars", "casino_games", "line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
+        db.execute("UPDATE brackets SET created_by = NULL WHERE created_by = ?", (user_id,))
+        for table in ("market_stars", "bracket_entries", "casino_games", "line_bets", "lottery_tickets", "limit_orders", "positions", "trades", "comments", "disputes", "market_blocks", "market_entries",
                       "activity", "comment_mutes", "trade_bans", "proposals"):
             db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         db.execute("DELETE FROM market_entries WHERE creator_id = ?", (user_id,))
@@ -10269,6 +10276,383 @@ def admin_release_email():
     else:
         flash("That email isn't blocked.", "error")
     return redirect(url_for("admin_security") + "#emails")
+
+
+# ---------------------------------------------------------------- brackets
+# Admins create a single-elimination bracket (any 2-64 teams; top seeds get byes). Each player fills in one bracket
+# before it locks. When an admin enters a game's winner, everyone who picked it is paid pick_reward right away;
+# when the final is entered, the three best brackets (most correct picks, then most points, where later rounds count
+# more, then whoever entered first) get prize1, prize2 and prize3. The optional entry fee goes to the lottery pot.
+
+BRACKET_MAX_AMOUNT = 100000
+
+
+def bracket_games(br):
+    return brackets.build_games(len(json.loads(br["teams"])))
+
+
+def bracket_results(br):
+    return brackets.parse_winners(json.loads(br["results"] or "{}"))
+
+
+def bracket_locked(br):
+    """No more entries or changes: the lock time passed, a result is in, or it's over."""
+    return (br["status"] != "open" or datetime.now() >= parse_dt(br["locks_at"])
+            or bool(bracket_results(br)))
+
+
+def _bracket_money(db, user_id, amount, br, detail):
+    """Pay (or, negative, charge) a player inside the caller's transaction, with an activity row."""
+    amount = cents(amount)
+    if abs(amount) < 0.01:
+        return 0.0
+    db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (amount, user_id))
+    log_activity(db, user_id, "bracket", amount, None, f"{br['title']}: {detail}")
+    return amount
+
+
+def _parse_amount(name, default="0"):
+    raw = (request.form.get(name, default) or "0").strip().replace(",", "")
+    value = float(raw)
+    if not math.isfinite(value) or value < 0 or value > BRACKET_MAX_AMOUNT:
+        raise ValueError
+    return cents(value)
+
+
+def create_bracket(db, user_id, title, description, teams, locks_at, entry_fee, pick_reward, prizes):
+    title, description = title.strip(), description.strip()
+    if not 3 <= len(title) <= 120:
+        raise TradeError("Give the bracket a title (3-120 characters).")
+    if len(description) > 1000:
+        raise TradeError("Keep the description under 1,000 characters.")
+    teams = [t.strip() for t in teams if t.strip()]
+    if not brackets.MIN_TEAMS <= len(teams) <= brackets.MAX_TEAMS:
+        raise TradeError(f"List between {brackets.MIN_TEAMS} and {brackets.MAX_TEAMS} teams, one per line.")
+    if any(len(t) > 40 for t in teams):
+        raise TradeError("Team names can be at most 40 characters.")
+    if len({t.lower() for t in teams}) != len(teams):
+        raise TradeError("Each team can only be listed once.")
+    if locks_at <= datetime.now():
+        raise TradeError("Picks have to lock in the future.")
+    p1, p2, p3 = prizes
+    if not p1 >= p2 >= p3:
+        raise TradeError("Prizes go up from 3rd to 1st place: 1st ≥ 2nd ≥ 3rd.")
+    cur = db.execute(
+        "INSERT INTO brackets (title, description, teams, entry_fee, pick_reward, prize1, prize2, prize3, locks_at, "
+        "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (title, description, json.dumps(teams), entry_fee, pick_reward, p1, p2, p3,
+         locks_at.strftime("%Y-%m-%d %H:%M:%S"), user_id, now_str()))
+    return cur.lastrowid
+
+
+def save_bracket_picks(db, user_id, bracket_id, picks):
+    """Create or update the player's bracket. The entry fee (if any) is charged the first time."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+        if br is None:
+            raise TradeError("That bracket doesn't exist.")
+        if bracket_locked(br):
+            raise TradeError("Picks for this bracket are locked.")
+        if db.execute("SELECT 1 FROM trade_bans WHERE user_id = ?", (user_id,)).fetchone():
+            raise TradeError("An admin has turned off betting for your account.")
+        block = overdue_block(db, user_id)
+        if block:
+            raise TradeError(block)
+        games = bracket_games(br)
+        clean = brackets.clean_picks(games, picks)
+        if not clean:
+            raise TradeError("Pick at least one winner.")
+        now = now_str()
+        entry = db.execute("SELECT * FROM bracket_entries WHERE bracket_id = ? AND user_id = ?",
+                           (bracket_id, user_id)).fetchone()
+        if entry is None:
+            fee = cents(br["entry_fee"])
+            if fee > 0:
+                bal = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
+                if bal + EPS < fee:
+                    raise TradeError(f"The entry fee is Ⓜ{fee:,.2f} but you have Ⓜ{bal:,.2f}.")
+                _bracket_money(db, user_id, -fee, br, "entry fee")
+                add_to_lottery_pot(db, fee, "fee")
+            db.execute("INSERT INTO bracket_entries (bracket_id, user_id, picks, fee_paid, created_at, updated_at) "
+                       "VALUES (?, ?, ?, ?, ?, ?)", (bracket_id, user_id, json.dumps(clean), fee, now, now))
+        else:
+            db.execute("UPDATE bracket_entries SET picks = ?, updated_at = ? WHERE id = ?",
+                       (json.dumps(clean), now, entry["id"]))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return len(clean), len(brackets.playable(games))
+
+
+def _rescore_entries(db, br, games, results):
+    for e in db.execute("SELECT id, picks FROM bracket_entries WHERE bracket_id = ?", (br["id"],)).fetchall():
+        correct, points = brackets.score(games, brackets.parse_winners(json.loads(e["picks"])), results)
+        db.execute("UPDATE bracket_entries SET correct = ?, points = ? WHERE id = ?", (correct, points, e["id"]))
+
+
+def set_bracket_result(db, bracket_id, gid, team):
+    """Record game gid's winner, pay everyone who picked it, and finish the bracket after the final.
+    Returns (number of correct pickers, whether the bracket just finished)."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+        if br is None or br["status"] != "open":
+            raise TradeError("Results can only be entered on a running bracket.")
+        games, results = bracket_games(br), bracket_results(br)
+        if gid not in brackets.ready_games(games, results):
+            raise TradeError("That game can't be settled yet (or already has a result).")
+        if team not in brackets.participants(games, gid, results):
+            raise TradeError("Pick one of the two teams in that game.")
+        results[gid] = team
+        db.execute("UPDATE brackets SET results = ? WHERE id = ?", (json.dumps(results), bracket_id))
+        teams = json.loads(br["teams"])
+        n_rounds = brackets.round_count(len(teams))
+        what = f"{brackets.round_name(games[gid]['round'], n_rounds)}: picked {teams[team]}"
+        winners = 0
+        for e in db.execute("SELECT id, user_id, picks FROM bracket_entries WHERE bracket_id = ?", (bracket_id,)).fetchall():
+            if brackets.parse_winners(json.loads(e["picks"])).get(gid) == team:
+                winners += 1
+                paid = _bracket_money(db, e["user_id"], br["pick_reward"], br, f"{what} correctly")
+                db.execute("UPDATE bracket_entries SET earned = ROUND(earned + ?, 2) WHERE id = ?", (paid, e["id"]))
+        _rescore_entries(db, br, games, results)
+        finished = gid == brackets.final_id(games)
+        if finished:
+            _award_bracket_prizes(db, br)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return winners, finished
+
+
+def bracket_standings(db, bracket_id):
+    return db.execute(
+        "SELECT e.*, u.username FROM bracket_entries e JOIN users u ON u.id = e.user_id WHERE e.bracket_id = ? "
+        "ORDER BY e.correct DESC, e.points DESC, e.created_at, e.id", (bracket_id,)).fetchall()
+
+
+def _award_bracket_prizes(db, br):
+    prizes = [br["prize1"], br["prize2"], br["prize3"]]
+    for place, e in enumerate(bracket_standings(db, br["id"])[:3], start=1):
+        paid = _bracket_money(db, e["user_id"], prizes[place - 1], br, f"finished #{place}")
+        db.execute("UPDATE bracket_entries SET place = ?, prize = ? WHERE id = ?", (place, paid, e["id"]))
+    db.execute("UPDATE brackets SET status = 'finished', finished_at = ? WHERE id = ?", (now_str(), br["id"]))
+
+
+def undo_bracket_result(db, bracket_id, gid):
+    """Take back a mistaken result (while the next game has none): the rewards it paid are taken back."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+        if br is None or br["status"] != "open":
+            raise TradeError("Only results on a running bracket can be undone.")
+        games, results = bracket_games(br), bracket_results(br)
+        if not brackets.undoable(games, results, gid):
+            raise TradeError("Undo the later game's result first.")
+        team = results.pop(gid)
+        db.execute("UPDATE brackets SET results = ? WHERE id = ?", (json.dumps(results), bracket_id))
+        for e in db.execute("SELECT id, user_id, picks, earned FROM bracket_entries WHERE bracket_id = ?",
+                            (bracket_id,)).fetchall():
+            if brackets.parse_winners(json.loads(e["picks"])).get(gid) == team and br["pick_reward"] > 0:
+                back = min(cents(br["pick_reward"]), cents(e["earned"]))
+                _bracket_money(db, e["user_id"], -back, br, "a result was corrected, its reward taken back")
+                db.execute("UPDATE bracket_entries SET earned = ROUND(earned - ?, 2) WHERE id = ?", (back, e["id"]))
+        _rescore_entries(db, br, games, results)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def cancel_bracket(db, bracket_id):
+    """Call off a bracket: entry fees are refunded; rewards already paid are kept."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        br = db.execute("SELECT * FROM brackets WHERE id = ?", (bracket_id,)).fetchone()
+        if br is None or br["status"] != "open":
+            raise TradeError("Only a running bracket can be cancelled.")
+        for e in db.execute("SELECT id, user_id, fee_paid FROM bracket_entries WHERE bracket_id = ?",
+                            (bracket_id,)).fetchall():
+            _bracket_money(db, e["user_id"], e["fee_paid"], br, "bracket cancelled, entry fee refunded")
+        db.execute("UPDATE brackets SET status = 'cancelled', finished_at = ? WHERE id = ?", (now_str(), bracket_id))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def bracket_view(br, picks, results, show_picks=True):
+    """Rounds of games for the template: each slot's team (as far as this bracket's picks say) and, once results
+    are in, the real teams and winner."""
+    teams = json.loads(br["teams"])
+    games = bracket_games(br)
+    n_rounds = brackets.round_count(len(teams))
+    rounds = [{"name": brackets.round_name(r, n_rounds), "games": []} for r in range(n_rounds)]
+    for g in games:
+        mine = brackets.participants(games, g["id"], picks)
+        real = brackets.participants(games, g["id"], results)
+        slots = []
+        for k in range(2):
+            t = mine[k]
+            slots.append({"team": t, "name": teams[t] if t is not None else None, "seed": t + 1 if t is not None else None,
+                          "real": real[k], "real_name": teams[real[k]] if real[k] is not None else None})
+        pick, result = picks.get(g["id"]), results.get(g["id"])
+        rounds[g["round"]]["games"].append({
+            "id": g["id"], "bye": g["bye"], "bye_name": teams[g["bye"]] if g["bye"] is not None else None,
+            "slots": slots, "pick": pick if show_picks else None, "result": result,
+            "pick_name": teams[pick] if pick is not None and show_picks else None,
+            "result_name": teams[result] if result is not None else None,
+            "hit": result is not None and pick == result if show_picks else None,
+        })
+    return rounds
+
+
+@app.get("/brackets")
+def brackets_page():
+    db = get_db()
+    rows = db.execute("SELECT b.*, (SELECT COUNT(*) FROM bracket_entries e WHERE e.bracket_id = b.id) AS entries "
+                      "FROM brackets b ORDER BY CASE b.status WHEN 'open' THEN 0 ELSE 1 END, b.locks_at DESC").fetchall()
+    mine = set()
+    if g.user:
+        mine = {r[0] for r in db.execute("SELECT bracket_id FROM bracket_entries WHERE user_id = ?", (g.user["id"],))}
+    items = [{"b": r, "teams": len(json.loads(r["teams"])), "locked": bracket_locked(r), "entered": r["id"] in mine}
+             for r in rows]
+    return render_template("brackets.html", items=items,
+                           locks_default=(datetime.now() + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M"))
+
+
+@app.post("/brackets")
+@admin_required
+def bracket_create():
+    db = get_db()
+    try:
+        locks_at = datetime.fromisoformat(request.form.get("locks_at", ""))
+        fee, reward = _parse_amount("entry_fee"), _parse_amount("pick_reward")
+        prizes = (_parse_amount("prize1"), _parse_amount("prize2"), _parse_amount("prize3"))
+    except ValueError:
+        flash(f"Enter a lock time and amounts between 0 and {BRACKET_MAX_AMOUNT:,}.", "error")
+        return redirect(url_for("brackets_page") + "#new")
+    try:
+        bid = create_bracket(db, g.user["id"], request.form.get("title", ""), request.form.get("description", ""),
+                             request.form.get("teams", "").splitlines(), locks_at, fee, reward, prizes)
+    except TradeError as e:
+        flash(str(e), "error")
+        return redirect(url_for("brackets_page") + "#new")
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
+    log_audit("bracket.create", "bracket", bid, br["title"],
+              f"{len(json.loads(br['teams']))} teams · Ⓜ{reward:,.2f}/pick · prizes Ⓜ{prizes[0]:,.2f}/"
+              f"{prizes[1]:,.2f}/{prizes[2]:,.2f}")
+    flash("Bracket created. Players can fill it in until it locks.", "success")
+    return redirect(url_for("bracket_page", bid=bid))
+
+
+@app.get("/brackets/<int:bid>")
+def bracket_page(bid):
+    db = get_db()
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
+    if br is None:
+        abort(404)
+    locked, results = bracket_locked(br), bracket_results(br)
+    games = bracket_games(br)
+    mine = None
+    if g.user:
+        mine = db.execute("SELECT * FROM bracket_entries WHERE bracket_id = ? AND user_id = ?",
+                          (bid, g.user["id"])).fetchone()
+    standings = bracket_standings(db, bid)
+    # whose bracket to show: your own, or (once picks are locked, so nobody can copy) anyone's from the standings
+    viewing = mine
+    try:
+        want = int(request.args.get("entry", ""))
+    except ValueError:
+        want = None
+    if want is not None and (locked or (mine and mine["id"] == want)):
+        viewing = next((e for e in standings if e["id"] == want), viewing)
+    picks = brackets.parse_winners(json.loads(viewing["picks"])) if viewing else {}
+    can_pick = bool(g.user) and not locked and (viewing is None or viewing is mine)
+    is_admin = bool(g.user and g.user["is_admin"])
+    teams = json.loads(br["teams"])
+    data = {"teams": teams, "games": [{"id": x["id"], "feed": x["feed"], "teams": x["teams"], "bye": x["bye"]}
+                                      for x in games]}
+    return render_template(
+        "bracket.html", br=br, teams=teams, locked=locked, rounds=bracket_view(br, picks, results),
+        mine=mine, viewing=viewing, viewing_name=next((e["username"] for e in standings if viewing and e["id"] == viewing["id"]), None),
+        standings=standings, can_pick=can_pick, is_admin=is_admin, data=data,
+        ready=set(brackets.ready_games(games, results)) if is_admin and br["status"] == "open" else set(),
+        undoable={gid for gid in results if brackets.undoable(games, results, gid)} if is_admin and br["status"] == "open" else set(),
+        playable=len(brackets.playable(games)), decided=len(results),
+        prizes=[br["prize1"], br["prize2"], br["prize3"]])
+
+
+@app.post("/brackets/<int:bid>/picks")
+@login_required
+def bracket_save(bid):
+    picks = {}
+    for key, value in request.form.items():
+        if key.startswith("g") and key[1:].isdigit() and value.strip().isdigit():
+            picks[int(key[1:])] = int(value)
+    try:
+        made, total = save_bracket_picks(get_db(), g.user["id"], bid, picks)
+    except TradeError as e:
+        flash(str(e), "error")
+    else:
+        flash(f"Bracket saved: {made} of {total} games picked." + ("" if made == total else
+              " You can come back and finish it until it locks."), "success")
+    return redirect(url_for("bracket_page", bid=bid))
+
+
+@app.post("/brackets/<int:bid>/result")
+@admin_required
+def bracket_result(bid):
+    db = get_db()
+    try:
+        gid, team = int(request.form.get("game", "")), int(request.form.get("team", ""))
+        winners, finished = set_bracket_result(db, bid, gid, team)
+    except ValueError:
+        flash("Pick a game and a winner.", "error")
+        return redirect(url_for("bracket_page", bid=bid))
+    except TradeError as e:
+        flash(str(e), "error")
+        return redirect(url_for("bracket_page", bid=bid))
+    br = db.execute("SELECT * FROM brackets WHERE id = ?", (bid,)).fetchone()
+    name = json.loads(br["teams"])[team]
+    log_audit("bracket.result", "bracket", bid, br["title"], f"Game {gid + 1}: {name} won")
+    flash(f"{name} advances. {winners} bracket{'s' if winners != 1 else ''} picked it"
+          + (f" and got Ⓜ{br['pick_reward']:,.2f}" if br["pick_reward"] > 0 and winners else "") + "."
+          + (" That was the final: prizes are paid." if finished else ""), "success")
+    return redirect(url_for("bracket_page", bid=bid))
+
+
+@app.post("/brackets/<int:bid>/undo")
+@admin_required
+def bracket_undo(bid):
+    db = get_db()
+    try:
+        gid = int(request.form.get("game", ""))
+        undo_bracket_result(db, bid, gid)
+    except (ValueError, TradeError) as e:
+        flash(str(e) if isinstance(e, TradeError) else "Pick a game.", "error")
+        return redirect(url_for("bracket_page", bid=bid))
+    br = db.execute("SELECT title FROM brackets WHERE id = ?", (bid,)).fetchone()
+    log_audit("bracket.undo", "bracket", bid, br["title"], f"Game {gid + 1}")
+    flash("Result taken back, along with the rewards it paid.", "success")
+    return redirect(url_for("bracket_page", bid=bid))
+
+
+@app.post("/brackets/<int:bid>/cancel")
+@admin_required
+def bracket_cancel(bid):
+    db = get_db()
+    try:
+        cancel_bracket(db, bid)
+    except TradeError as e:
+        flash(str(e), "error")
+        return redirect(url_for("bracket_page", bid=bid))
+    br = db.execute("SELECT title FROM brackets WHERE id = ?", (bid,)).fetchone()
+    log_audit("bracket.cancel", "bracket", bid, br["title"])
+    flash("Bracket cancelled and entry fees refunded.", "success")
+    return redirect(url_for("bracket_page", bid=bid))
 
 
 @app.errorhandler(400)

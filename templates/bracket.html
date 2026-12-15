@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block title %}{{ br.title }} · Brackets · MAMS Prediction Market{% endblock %}
+{% macro slot(gm, k, s) -%}
+  {%- set is_real_winner = gm.result is not none and s.real is not none and gm.result == s.real -%}
+  {%- if can_pick -%}
+  <label class="bk-team">
+    <input type="radio" name="g{{ gm.id }}" data-k="{{ k }}" value="{{ s.team if s.team is not none else '' }}"
+      {{ 'checked' if gm.pick is not none and gm.pick == s.team }} {{ 'disabled' if s.team is none }}>
+    <span class="bk-seed">{{ s.seed or '' }}</span><span class="bk-name">{{ s.name or 'TBD' }}</span>
+  </label>
+  {%- else -%}
+  {# once results are in, show who really played; your pick is marked beside it #}
+  {%- set name = s.real_name or s.name -%}
+  {%- set team = s.real if s.real is not none else s.team -%}
+  <div class="bk-team {{ 'won' if is_real_winner }} {{ 'picked' if gm.pick is not none and gm.pick == team }} {{ 'muted' if s.real is none and gm.result is none and locked and s.name }}">
+    <span class="bk-seed">{{ (team + 1) if team is not none else '' }}</span><span class="bk-name">{{ name or 'TBD' }}</span>
+    {%- if is_admin and gm.id in ready and s.real is not none %}
+    <form method="post" action="{{ url_for('bracket_result', bid=br.id) }}" class="bk-admin">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="game" value="{{ gm.id }}"><input type="hidden" name="team" value="{{ s.real }}">
+      <button class="btn btn-small btn-ghost" data-confirm="Everyone who picked {{ s.real_name }} gets Ⓜ{{ br.pick_reward|money }}."
+        data-confirm-title="{{ s.real_name }} won this game?" data-confirm-label="Enter result">Won</button>
+    </form>
+    {%- endif %}
+  </div>
+  {%- endif -%}
+{%- endmacro %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ br.title }}</h1>
+    {% if br.description %}<p class="muted">{{ br.description }}</p>{% endif %}
+  </div>
+  <a class="btn btn-small btn-ghost" href="{{ url_for('brackets_page') }}">All brackets →</a>
+</div>
+
+<div class="card bracket-head">
+  <div class="bracket-head-stats">
+    <div><span class="muted small">Status</span><b>
+      {% if br.status == 'finished' %}Finished{% elif br.status == 'cancelled' %}Cancelled
+      {% elif locked %}In progress · {{ decided }} of {{ playable }} games decided
+      {% else %}Open for picks · locks {{ br.locks_at|when }} ({{ br.locks_at|until }}){% endif %}</b></div>
+    <div><span class="muted small">Per correct pick</span><b>Ⓜ{{ br.pick_reward|money }}</b></div>
+    <div><span class="muted small">Prizes (1st / 2nd / 3rd)</span><b>Ⓜ{{ prizes[0]|money }} / Ⓜ{{ prizes[1]|money }} / Ⓜ{{ prizes[2]|money }}</b></div>
+    <div><span class="muted small">Entry</span><b>{% if br.entry_fee %}Ⓜ{{ br.entry_fee|money }}{% else %}Free{% endif %}</b></div>
+  </div>
+  {% if mine %}
+    <p class="small">Your bracket: <b>{{ mine.correct }}</b> correct, Ⓜ{{ mine.earned|money }} earned so far
+      {%- if mine.place %}, finished <b>#{{ mine.place }}</b> (Ⓜ{{ mine.prize|money }}){% endif %}.</p>
+  {% elif not user %}
+    <p class="small"><a href="{{ url_for('login', next=request.path) }}">Log in</a> to fill in a bracket.</p>
+  {% elif not locked %}
+    <p class="small muted">You haven't entered yet: pick winners below and save.</p>
+  {% endif %}
+  <p class="muted small">Ranking: most correct picks; ties go to more points (a correct pick is worth 1 in the first
+    round, 2 in the next, then 4, …), then to whoever entered first.</p>
+  {% if is_admin and br.status == 'open' %}
+  <form method="post" action="{{ url_for('bracket_cancel', bid=br.id) }}" class="row-actions">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn btn-small btn-ghost" data-confirm="Entry fees are refunded. Rewards already paid are kept. This can't be undone."
+      data-confirm-title="Cancel this bracket?" data-confirm-label="Cancel bracket">Cancel bracket</button>
+  </form>
+  {% endif %}
+</div>
+
+{% if viewing and mine and viewing.id != mine.id %}
+  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket. <a href="{{ url_for('bracket_page', bid=br.id) }}">Back to yours</a></p>
+{% elif viewing and not mine %}
+  <p class="small">Showing <b>{{ viewing_name }}</b>'s bracket.</p>
+{% endif %}
+
+{% if can_pick %}<form method="post" action="{{ url_for('bracket_save', bid=br.id) }}" data-bracket-form>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
+<div class="bracket-scroll">
+  <div class="bracket" style="--rounds: {{ rounds|length }}">
+    {% for rnd in rounds %}
+    <div class="bk-round">
+      <h3 class="bk-round-name">{{ rnd.name }}</h3>
+      <div class="bk-games">
+        {% for gm in rnd.games %}
+        {% if gm.bye is not none %}
+        <div class="bk-game bk-bye"><div class="bk-team"><span class="bk-seed">{{ gm.bye + 1 }}</span><span class="bk-name">{{ gm.bye_name }}</span><span class="muted small">bye</span></div></div>
+        {% else %}
+        <div class="bk-game {{ 'hit' if gm.hit }} {{ 'miss' if gm.hit == false and gm.result is not none and gm.pick is not none }}" data-game="{{ gm.id }}">
+          {{ slot(gm, 0, gm.slots[0]) }}
+          {{ slot(gm, 1, gm.slots[1]) }}
+          {% if not can_pick and gm.pick_name and (gm.result is none or gm.pick != gm.result) %}
+            <div class="bk-pick small {{ 'down' if gm.result is not none else 'muted' }}">Pick: {{ gm.pick_name }}</div>
+          {% endif %}
+          {% if is_admin and gm.id in undoable %}
+          <form method="post" action="{{ url_for('bracket_undo', bid=br.id) }}" class="bk-admin">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="game" value="{{ gm.id }}">
+            <button class="btn btn-small btn-ghost" data-confirm="The rewards this result paid are taken back."
+              data-confirm-title="Undo {{ gm.result_name }}'s win?" data-confirm-label="Undo result">Undo</button>
+          </form>
+          {% endif %}
+        </div>
+        {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% if can_pick %}
+  <div class="bracket-save">
+    <button class="btn">{{ 'Save changes' if mine else ('Enter bracket' ~ (' (Ⓜ' ~ (br.entry_fee|money) ~ ')' if br.entry_fee else '')) }}</button>
+    <span class="muted small" data-bracket-progress></span>
+  </div>
+</form>
+<script type="application/json" id="bracket-data">{{ data|tojson }}</script>
+{% endif %}
+
+<div class="card">
+  <h2>Standings <span class="muted small">{{ standings|length }} bracket{{ '' if standings|length == 1 else 's' }}</span></h2>
+  {% if standings %}
+  <table class="table">
+    <thead><tr><th>#</th><th>Player</th><th class="num">Correct</th><th class="num">Points</th><th class="num">Earned</th>{% if br.status == 'finished' %}<th class="num">Prize</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for e in standings %}
+      <tr {% if mine and e.id == mine.id %}class="me"{% endif %}>
+        <td>{{ loop.index }}</td>
+        <td>{% if locked or (mine and e.id == mine.id) %}<a href="{{ url_for('bracket_page', bid=br.id, entry=e.id) }}">{{ e.username }}</a>{% else %}{{ e.username }}{% endif %}</td>
+        <td class="num">{{ e.correct }}</td><td class="num">{{ e.points }}</td><td class="num">Ⓜ{{ e.earned|money }}</td>
+        {% if br.status == 'finished' %}<td class="num">{% if e.prize %}Ⓜ{{ e.prize|money }}{% endif %}</td>{% endif %}
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if not locked %}<p class="muted small">Picks stay hidden until the bracket locks.</p>{% endif %}
+  {% else %}<p class="muted">No brackets entered yet.</p>{% endif %}
+</div>
+{% endblock %}
