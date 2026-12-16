@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_ui.html" import spark, delta, ocolor %}
+{% from "_ui.html" import spark, delta, line_delta, ocolor %}
 {% block content %}
 {% macro status_pill(b, short=False) -%}
   {%- if b.state == 'open' %}<span class="closes" title="Betting closes {{ b.m.closes_at|when }}">{{ b.m.closes_at|until }}</span>
@@ -70,12 +70,12 @@
         </div>
         <h2><a href="{{ url_for('market', mid=b.m.id) }}">{{ b.m.question }}</a></h2>
         {% if b.moving_line %}
-          <div class="ou-line">Moving Line · 50/50</div>
+          <div class="ou-line">Moving Line · even-money bets on the current line</div>
           <div class="chance"><span class="chance-pct">{{ b.moving_line.text }}</span>
-            <span class="muted">current line</span></div>
+            <span class="muted">current line</span> {{ line_delta(b.trend) }}</div>
           <div class="price-btns">
             {% for o in b.outcomes %}
-            <a class="price-btn {{ 'yes' if loop.first else 'no' }}" href="{{ url_for('market', mid=b.m.id, pick=o.id) }}#trade">{{ 'Over' if loop.first else 'Under' }} <b>50¢</b></a>
+            <a class="price-btn {{ 'yes' if loop.first else 'no' }}" href="{{ url_for('market', mid=b.m.id, pick=o.id) }}#trade">{{ 'Over' if loop.first else 'Under' }} <b>{{ b.moving_line.text }}</b></a>
             {% endfor %}
           </div>
         {% elif b.binary %}
@@ -119,9 +119,15 @@
     {% for x in movers %}
     <a class="mover" href="{{ url_for('market', mid=x.b.m.id) }}">
       <span class="mover-q">{{ x.b.m.question }}</span>
+      {% if x.b.moving_line %}
+      <span class="mover-o">moving line</span>
+      <span class="mover-p">{{ x.b.moving_line.text }}</span>
+      {{ line_delta(x.b.trend) }}
+      {% else %}
       <span class="mover-o">{{ x.o.label if not x.b.binary else ('chance of ' ~ (x.o.label if x.b.ou else 'Yes')) }}</span>
       <span class="mover-p">{{ x.o.price|pct }}</span>
       {{ delta(x.b.trend, x.idx) }}
+      {% endif %}
     </a>
     {% endfor %}
   </div>
@@ -169,18 +175,18 @@
       </div>
       <h3><a class="stretch" href="{{ url_for('market', mid=b.m.id) }}">{{ b.m.question }}</a></h3>
       {% if b.moving_line %}
-        <div class="ou-line">Moving Line · 50/50{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
+        <div class="ou-line">Moving Line{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
         <div class="card-chance">
           <div class="chance">
             <span class="chance-pct">{{ b.moving_line.text }}</span>
-            <span class="chance-sub">line · ±{{ b.moving_line.step|string|replace('.0', '') }}/Ⓜ100</span>
+            <span class="chance-sub">current line {{ line_delta(b.trend) }}</span>
           </div>
           {{ spark(b.trend, 0, 'var(--yes)', 140, 44) }}
         </div>
         {% if b.state == 'open' %}
         <div class="price-btns">
-          <a class="price-btn yes" href="{{ url_for('market', mid=b.m.id, pick=b.outcomes[0].id) }}#trade">Over <b>50¢</b></a>
-          <a class="price-btn no" href="{{ url_for('market', mid=b.m.id, pick=b.outcomes[1].id) }}#trade">Under <b>50¢</b></a>
+          <a class="price-btn yes" href="{{ url_for('market', mid=b.m.id, pick=b.outcomes[0].id) }}#trade">Over <b>{{ b.moving_line.text }}</b></a>
+          <a class="price-btn no" href="{{ url_for('market', mid=b.m.id, pick=b.outcomes[1].id) }}#trade">Under <b>{{ b.moving_line.text }}</b></a>
         </div>
         {% endif %}
       {% elif b.binary and live %}

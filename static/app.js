@@ -914,7 +914,7 @@ function setupMarketForm(form) {
     card.append(meta, el('h3', '', field('question').trim() || 'Your question will show up here'));
     if (ml) {
       const step = (field('line_step') || '1').replace(/\.0$/, '');
-      card.append(el('div', 'ou-line', `Moving Line · 50/50 · moves ±${step} per Ⓜ100`));
+      card.append(el('div', 'ou-line', `Moving Line · even money · moves about ±${step} per Ⓜ100 at the start`));
       const row = el('div', 'chance-row');
       const chance = el('div', 'chance');
       chance.append(el('span', 'chance-pct', ouText()), document.createTextNode(' '), el('span', 'muted', 'starting line'));

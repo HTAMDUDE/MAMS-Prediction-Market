@@ -36,7 +36,7 @@
       </div>
       <h1 class="question">{{ b.m.question }}</h1>
       {% if b.moving_line %}
-        <div class="ou-line">Moving Line · 50/50 · moves ±{{ b.moving_line.step|string|replace('.0', '') }} per Ⓜ100{% if b.moving_line.min is not none or b.moving_line.max is not none %} (bounds {% if b.moving_line.min is not none %}{{ b.moving_line.min }}{% else %}−∞{% endif %} to {% if b.moving_line.max is not none %}{{ b.moving_line.max }}{% else %}+∞{% endif %}){% endif %}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
+        <div class="ou-line">Moving Line · even money · moves about ±{{ b.moving_line.step|string|replace('.0', '') }} per Ⓜ100 near the opening line, slower the further it gets{% if b.moving_line.min is not none or b.moving_line.max is not none %} (bounds {% if b.moving_line.min is not none %}{{ b.moving_line.min }}{% else %}−∞{% endif %} to {% if b.moving_line.max is not none %}{{ b.moving_line.max }}{% else %}+∞{% endif %}){% endif %}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
       {% elif b.ou %}
         <div class="ou-line">Over / Under {{ b.ou.text }}{% if b.ou.result %} · Result: <b>{{ b.ou.result }}</b>{% endif %}</div>
       {% endif %}
@@ -142,7 +142,7 @@
     {% if my_line_bets %}
     <div class="card" id="my-line-bets" data-live-block>
       <h2>Your moving-line bets</h2>
-      <p class="muted small">Cash-out values are what you'd get right now, after any late fee, and never more than your stake. Cashing out moves the line back, so your other bets on the same market are worth less afterwards. Lines are shown to 1 decimal place, but bets use the exact line.</p>
+      <p class="muted small">Cash-out values are what you'd get right now, after any late fee, and never more than your stake: cashing out gets you out early, and winnings come from being right when it settles. A bet the line has moved away from keeps some value. Cashing out moves the line back, so your other bets on the same market are worth less afterwards. Lines are shown to 1 decimal place, but bets use the exact line.</p>
       <div class="table-scroll">
       <table class="table stack-mobile">
         <thead><tr><th>Your line</th><th class="num">Stake</th><th class="num">Pays if right</th><th class="num">{{ 'Result' if b.state == 'resolved' else 'Cash-out now' }}</th><th></th></tr></thead>

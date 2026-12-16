@@ -365,7 +365,10 @@ NEW_COLUMNS = {
                 ("stock_ticker", "TEXT"), ("stock_date", "TEXT"),
                 ("stock_status", "TEXT NOT NULL DEFAULT ''"), ("stock_note", "TEXT NOT NULL DEFAULT ''"),
                 # Moving-Line Over/Under markets: line_step non-NULL enables 50/50 fixed-price moving line.
-                ("line_step", "REAL"), ("line_min", "REAL"), ("line_max", "REAL")],
+                ("line_step", "REAL"), ("line_min", "REAL"), ("line_max", "REAL"),
+                # line_anchor: the opening line; line_pressure: Over stakes minus Under stakes of the open bets.
+                # The line is always line_for_pressure(): anchor plus a bell-curve-damped move (see there).
+                ("line_anchor", "REAL"), ("line_pressure", "REAL NOT NULL DEFAULT 0")],
     "proposals": [("rules_source", "TEXT NOT NULL DEFAULT ''"), ("rules_otherwise", "TEXT NOT NULL DEFAULT ''"),
                   ("ou_line", "REAL"), ("ou_unit", "TEXT NOT NULL DEFAULT ''"),
                   ("fee", "REAL NOT NULL DEFAULT 0"),  # creation fee paid, refunded on withdrawal
@@ -617,11 +620,34 @@ def add_to_lottery_pot(db, amount, source="fee"):
     )
 
 
+# How the line moves. Near the opening line, Ⓜ100 moves it about one step, as before. Its speed per Ⓜ then falls off
+# along a bell-shaped curve (sech) the further it gets from the opening line, so each extra step costs more: moving it
+# 10 steps (one "spread") takes about Ⓜ1,200, 20 steps Ⓜ3,600, 30 steps Ⓜ10,000, 40 steps Ⓜ27,000. One big bet
+# can't throw the line to the far end any more. The line is a function of the money in open bets alone
+# (line_for_pressure), so cashing a bet out exactly undoes its push.
+LINE_SPREAD_STEPS = 10
+LINE_DEPTH = 100.0 * LINE_SPREAD_STEPS  # Ⓜ that move the line one spread near the opening line (before damping)
+LINE_TAIL = math.sqrt(math.pi / 2)      # win-chance curve: as steep as a normal curve at the line, with fat tails
+
+
+def backfill_line_pressure(db):
+    """Moving-line markets from before the bell-curve model: record the money in their open bets as pressure, and
+    pick the anchor that keeps their current line exactly where it is."""
+    rows = db.execute("SELECT * FROM markets WHERE line_step IS NOT NULL AND line_anchor IS NULL").fetchall()
+    for m in rows:
+        p = db.execute("SELECT COALESCE(SUM(CASE WHEN side = 'over' THEN stake ELSE -stake END), 0) FROM line_bets "
+                       "WHERE market_id = ? AND status = 'open'", (m["id"],)).fetchone()[0]
+        p = round(p + 0.0, 2)
+        anchor = float(m["ou_line"]) - LINE_SPREAD_STEPS * float(m["line_step"]) * math.asinh(p / LINE_DEPTH)
+        db.execute("UPDATE markets SET line_anchor = ?, line_pressure = ? WHERE id = ?", (anchor, p, m["id"]))
+
+
 def init_db():
     db = connect()
     with open(os.path.join(BASE_DIR, "schema.sql")) as f:
         db.executescript(f.read())
     migrate(db)
+    backfill_line_pressure(db)
     mark_loan_rules_start(db)
     mark_compound_late_fees(db)
     backfill_security(db)
@@ -881,6 +907,37 @@ def clamp_line(x, lo=None, hi=None):
     return exact_line(v)
 
 
+def line_spread(m):
+    return LINE_SPREAD_STEPS * float(m["line_step"])
+
+
+def line_pressure(m):
+    return float(m["line_pressure"] or 0.0) if "line_pressure" in m.keys() else 0.0
+
+
+def line_anchor(m):
+    a = m["line_anchor"] if "line_anchor" in m.keys() else None
+    if a is not None:
+        return float(a)
+    # (not set yet: work it back from the current line, as backfill_line_pressure does)
+    return float(m["ou_line"]) - line_spread(m) * math.asinh(line_pressure(m) / LINE_DEPTH)
+
+
+def line_for_pressure(m, pressure):
+    """The line when open Over stakes minus open Under stakes total `pressure`."""
+    raw = line_anchor(m) + line_spread(m) * math.asinh(float(pressure) / LINE_DEPTH)
+    return clamp_line(raw, m["line_min"], m["line_max"])
+
+
+def line_win_chance(side, locked, line, spread):
+    """Chance a bet locked at `locked` wins if the line `line` is right. Steep near the bet's line like a bell
+    curve, but with fat tails, so a bet far behind keeps some value rather than dropping to nothing."""
+    diff = (line - locked) if side == "over" else (locked - line)
+    if abs(diff) < 1e-9:
+        return 0.5
+    return 0.5 + math.atan(LINE_TAIL * diff / spread) / math.pi
+
+
 def parse_moving_line_fields(f):
     """Read starting line (1 decimal), unit, preset step, and optional min/max bounds. Returns (dict, error)."""
     line, unit, err = parse_ou(f)
@@ -930,11 +987,9 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
     if stake < MIN_BET - EPS:
         raise TradeError(f"Minimum bet is Ⓜ{MIN_BET:.0f}.")
     cur = exact_line(m["ou_line"])
-    step = float(m["line_step"])
-    lo, hi = m["line_min"], m["line_max"]
-    delta = step * (stake / 100.0)
-    new_line = clamp_line(cur + delta if side == "over" else cur - delta, lo, hi)
-    locked = clamp_line(cur, lo, hi)
+    pressure = cents(line_pressure(m) + (stake if side == "over" else -stake))
+    new_line = line_for_pressure(m, pressure)
+    locked = clamp_line(cur, m["line_min"], m["line_max"])
     shares = cents(stake * 2.0)
     late = late_fee(shares, 0.5, late_multiplier(m), buy=True)
     if balance is not None and stake + fee + late > balance + EPS:
@@ -948,99 +1003,46 @@ def quote_moving_line_bet(m, side, stake, balance=None, fee=0.0):
         raise TradeError(f"You don't have enough for that bet. Your balance is Ⓜ{balance:,.2f}.")
     return {
         "side": side, "stake": stake, "shares": shares, "current_line": cur,
-        "locked_line": locked, "new_line": new_line, "late": late, "fee": fee,
+        "locked_line": locked, "new_line": new_line, "pressure": pressure, "late": late, "fee": fee,
     }
 
 
-def own_other_same_side_stake(db, user_id, market_id, side, exclude_bet_id=None):
-    """Total stake of `user_id`'s OTHER open Moving-Line bets on the same side of `market_id`.
-    Excluded from early cash-out pricing so a player can't pump their own bet with a second bet."""
-    if exclude_bet_id is not None:
-        return float(db.execute(
-            "SELECT COALESCE(SUM(stake), 0) FROM line_bets "
-            "WHERE user_id = ? AND market_id = ? AND side = ? AND status = 'open' AND id != ?",
-            (user_id, market_id, side, exclude_bet_id),
-        ).fetchone()[0])
-    return float(db.execute(
-        "SELECT COALESCE(SUM(stake), 0) FROM line_bets "
-        "WHERE user_id = ? AND market_id = ? AND side = ? AND status = 'open'",
-        (user_id, market_id, side),
-    ).fetchone()[0])
-
-
-def market_line_net_cash(db, market_id):
-    """Total stakes put into `market_id`'s moving-line bets minus cash-outs already paid out."""
-    row = db.execute(
-        "SELECT COALESCE(SUM(stake), 0) - COALESCE(SUM(CASE WHEN status = 'cashed_out' THEN payout ELSE 0 END), 0) "
-        "FROM line_bets WHERE market_id = ?",
-        (market_id,),
-    ).fetchone()
-    return max(0.0, cents(row[0]))
-
-
-def liquidate_line_bets(m, bets, net_cash_in=None):
+def liquidate_line_bets(m, bets):
     """What cashing out all of `bets` (one player's open bets in market m) would pay right now, before any late fee.
-    Each cash-out moves the line back and lowers the rest, so they're cashed one after another, best first: this is
-    what the player could actually get, not the sum of each bet's value on its own."""
+    Each cash-out moves the line back and changes what the rest are worth, so they're cashed one after another, best
+    first: this is what the player could actually get, not the sum of each bet's value on its own."""
     state = dict(m)
     left, total = list(bets), 0.0
-    rem_cash = net_cash_in
     while left:
-        quotes = []
-        side_total = {}
-        for b in left:
-            side_total[b["side"]] = side_total.get(b["side"], 0.0) + float(b["stake"])
-        for b in left:
-            other = side_total[b["side"]] - float(b["stake"])
-            quotes.append((quote_moving_line_cashout(state, b, own_other_stake=other, net_cash_in=rem_cash,
-                                                     with_late=False), b))
-        q, best = max(quotes, key=lambda x: x[0]["gross"])
+        q, best = max(((quote_moving_line_cashout(state, b, with_late=False), b) for b in left),
+                      key=lambda x: x[0]["gross"])
         total += q["gross"]
-        if rem_cash is not None:
-            rem_cash = max(0.0, cents(rem_cash - q["gross"]))
-        state["ou_line"] = q["new_line"]
+        state["ou_line"], state["line_pressure"] = q["new_line"], q["pressure"]
         left.remove(best)
     return cents(total)
 
 
-def quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=0.0, net_cash_in=None, with_late=True):
-    """Formula-based early cash-out value for an open Moving-Line bet.
-    Evaluates win probability on a logistic curve scaled by 5 * line_step using the exit midpoint.
-    Allows legitimate early profit when OTHER traders move the line in your favor, while staying
-    strictly zero-sum / anti-arbitrage across any number of accounts:
-      1. Subtracts the user's own other same-side open bets (`own_other_stake`) so you can't self-pump.
-      2. Caps early profit at what the pushing stake loses (`profit_cap`) and at the market's
-         remaining `net_cash_in`, so colluding accounts can never extract more than was put in."""
-    cur = exact_line(m["ou_line"])
-    step = float(m["line_step"])
-    lo, hi = m["line_min"], m["line_max"]
+def quote_moving_line_cashout(m, bet, move_line=True, with_late=True):
+    """Early cash-out value of an open Moving-Line bet: twice the stake times its win chance at the line as it will
+    be once this bet's own push is taken back out, and never more than the stake.
+    - Valuing at the line after your own push is removed means betting and cashing straight out gives back the
+      stake and nothing more: your own bet can't make itself worth more.
+    - Capping at the stake means no cash-out is ever a profit. A profit here would be farmable with a second
+      account (one pushes the line, the other cashes out); winnings come from being right when the market settles.
+    - The win chance has fat tails (line_win_chance), so a bet the line has run away from keeps some value."""
     stake = float(bet["stake"])
-    locked = float(bet["locked_line"])
     side = bet["side"]
-    delta = step * (stake / 100.0) if move_line else 0.0
-    new_line = clamp_line(cur - delta if side == "over" else cur + delta, lo, hi)
-    own_push = step * (max(0.0, float(own_other_stake)) / 100.0)
-    eff_cur = clamp_line(cur - own_push if side == "over" else cur + own_push, lo, hi)
-    eff_new = clamp_line(eff_cur - delta if side == "over" else eff_cur + delta, lo, hi)
-    mid = (eff_cur + eff_new) / 2.0
-    diff = (mid - locked) if side == "over" else (locked - mid)
-    sigma = max(0.5, 5.0 * step)
-    z = max(-30.0, min(30.0, diff / sigma))
-    p_win = 1.0 / (1.0 + math.exp(-z))
-    if diff <= 0:
-        gross = floor_cents(2.0 * stake * p_win)
+    if move_line:
+        pressure = cents(line_pressure(m) - (stake if side == "over" else -stake))
+        exit_line = line_for_pressure(m, pressure)
     else:
-        delta_self = step * (stake / 100.0)
-        s_push = (diff / step) * 100.0 if step > 0 else 0.0
-        profit_self = stake * (2.0 * p_win - 1.0)
-        z_self = max(-30.0, min(30.0, delta_self / sigma))
-        profit_cap = s_push * (2.0 / (1.0 + math.exp(-z_self)) - 1.0)
-        gross = floor_cents(stake + min(profit_self, profit_cap))
-    if net_cash_in is not None:
-        gross = min(gross, floor_cents(max(0.0, float(net_cash_in))))
+        pressure, exit_line = line_pressure(m), exact_line(m["ou_line"])
+    p_win = line_win_chance(side, float(bet["locked_line"]), exit_line, line_spread(m))
+    gross = min(cents(stake), floor_cents(2.0 * stake * p_win))
     late = (min(late_fee(2.0 * stake, p_win, late_multiplier(m), buy=False), gross)
             if (with_late and move_line and gross >= 0.01) else 0.0)
-    return {"gross": gross, "late": late, "net": cents(gross - late), "p_win": p_win, "new_line": new_line}
+    return {"gross": gross, "late": late, "net": cents(gross - late), "p_win": p_win, "new_line": exit_line,
+            "pressure": pressure}
 
 
 # ---------------------------------------------------------------- stock over/unders
@@ -1539,8 +1541,8 @@ _market_books = {}  # (DB_PATH, market_id) -> (version, time cached, {user_id: v
 
 def _open_book_values(db, user_id):
     open_rows = db.execute(
-        "SELECT id, b, ou_line, line_step, line_min, line_max, closes_at FROM markets WHERE status = 'open'"
-    ).fetchall()
+        "SELECT id, b, ou_line, line_step, line_min, line_max, line_anchor, line_pressure, closes_at FROM markets "
+        "WHERE status = 'open'").fetchall()
     if not open_rows:
         return {}
     if user_id is not None:
@@ -1561,7 +1563,7 @@ def _open_book_values(db, user_id):
         for m in open_rows:
             mid = m["id"]
             versions[mid] = (trades_v.get(mid), shares_v.get(mid), bets_v.get(mid), m["b"], m["ou_line"],
-                             m["line_step"], m["line_min"], m["line_max"])
+                             m["line_step"], m["line_min"], m["line_max"], m["line_anchor"], m["line_pressure"])
             hit = _market_books.get((DB_PATH, mid))
             if hit and hit[0] == versions[mid] and now - hit[1] < MARKET_BOOK_TTL:
                 for uid, value in hit[2].items():
@@ -1627,9 +1629,8 @@ def _value_books(db, open_rows, user_id):
                               f"WHERE status = 'open' AND market_id IN ({ph})" + mine.replace("p.", ""),
                               mids + list(args)):
             groups.setdefault((bet["user_id"], bet["market_id"]), []).append(bet)
-        net_cash_by_mid = {mid: market_line_net_cash(db, mid) for mid in {m for _, m in groups}}
         for (uid, mid), bets in groups.items():
-            result.setdefault(uid, {})[mid] = liquidate_line_bets(ml_markets[mid], bets, net_cash_in=net_cash_by_mid[mid])
+            result.setdefault(uid, {})[mid] = liquidate_line_bets(ml_markets[mid], bets)
     return result
 
 
@@ -1849,13 +1850,10 @@ def refund_user_in_market(db, user_id, market_id, reason="Refund"):
             "SELECT side, stake FROM line_bets WHERE user_id = ? AND market_id = ? AND status = 'open'",
             (user_id, market_id),
         ).fetchall()
-        cur_line = exact_line(m["ou_line"])
-        step = float(m["line_step"])
-        for b_row in open_bets:
-            delta = step * (float(b_row["stake"]) / 100.0)
-            cur_line = clamp_line(cur_line - delta if b_row["side"] == "over" else cur_line + delta,
-                                  m["line_min"], m["line_max"])
-        db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (cur_line, market_id))
+        pressure = cents(line_pressure(m) - sum(float(r["stake"]) if r["side"] == "over" else -float(r["stake"])
+                                                for r in open_bets))
+        db.execute("UPDATE markets SET ou_line = ?, line_pressure = ? WHERE id = ?",
+                   (line_for_pressure(m, pressure), pressure, market_id))
         db.execute("DELETE FROM line_bets WHERE user_id = ? AND market_id = ?", (user_id, market_id))
         db.execute("UPDATE limit_orders SET status = 'cancelled', updated_at = ? "
                    "WHERE user_id = ? AND market_id = ? AND status = 'open'", (now_str(), user_id, market_id))
@@ -2859,7 +2857,7 @@ def _apply_line_bet(db, m, outs, user, side, stake, via=""):
             log_activity(db, payee, "earning", q["late"], m, f"Late trading fee from {user['username']}")
         else:
             add_to_lottery_pot(db, q["late"], "fee")
-    db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (q["new_line"], market_id))
+    db.execute("UPDATE markets SET ou_line = ?, line_pressure = ? WHERE id = ?", (q["new_line"], q["pressure"], market_id))
     cur = db.execute(
         "INSERT INTO line_bets (user_id, market_id, side, stake, locked_line, status, created_at) "
         "VALUES (?, ?, ?, ?, ?, 'open', ?)",
@@ -2946,9 +2944,7 @@ def cashout_line_bet(db, user_id, bet_id, min_net=None):
             raise TradeError(block)
         outs = get_outcomes(db, m["id"])
         user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        other = own_other_same_side_stake(db, user_id, m["id"], bet["side"], exclude_bet_id=bet_id)
-        q = quote_moving_line_cashout(m, bet, move_line=True, own_other_stake=other,
-                                      net_cash_in=market_line_net_cash(db, m["id"]))
+        q = quote_moving_line_cashout(m, bet, move_line=True)
         if min_net is not None and q["net"] < min_net - 0.005:
             raise TradeError(f"The line moved since you loaded the page, so this bet now pays Ⓜ{q['net']:,.2f} instead "
                              f"of Ⓜ{min_net:,.2f}. Nothing was sold; check the new value and try again.")
@@ -2957,7 +2953,7 @@ def cashout_line_bet(db, user_id, bet_id, min_net=None):
         side_title = "Over" if bet["side"] == "over" else "Under"
         line_txt = line_text(bet["locked_line"], m["ou_unit"])
         outcome_id = outs[0]["id"] if bet["side"] == "over" else outs[1]["id"]
-        db.execute("UPDATE markets SET ou_line = ? WHERE id = ?", (q["new_line"], m["id"]))
+        db.execute("UPDATE markets SET ou_line = ?, line_pressure = ? WHERE id = ?", (q["new_line"], q["pressure"], m["id"]))
         db.execute("UPDATE line_bets SET status = 'cashed_out', payout = ?, closed_at = ? WHERE id = ?",
                    (q["gross"], now, bet_id))
         if q["gross"] > 0:
@@ -3410,6 +3406,8 @@ def create_market(db, question, description, category, closes_at, labels, b, cre
             (question, description, category, b, closes_at, created_by, now_str(), rules_source, rules_otherwise,
              ou_line, ou_unit or "", stock_ticker, stock_date, line_step, line_min, line_max))
         mid = cur.lastrowid
+        if line_step is not None:
+            db.execute("UPDATE markets SET line_anchor = ou_line, line_pressure = 0 WHERE id = ?", (mid,))
         for i, label in enumerate(labels):
             db.execute("INSERT INTO outcomes (market_id, label, position) VALUES (?, ?, ?)", (mid, label, i))
         snapshot_prices(db, mid, b)
@@ -5100,6 +5098,10 @@ def index():
         idx = 0 if b["binary"] else max(range(len(b["outcomes"])), key=lambda i: abs(b["trend"]["delta"][i])
                                         if i < len(b["trend"]["delta"]) else 0)
         delta = b["trend"]["delta"][idx] if idx < len(b["trend"]["delta"]) else 0
+        if b.get("moving_line") and b["m"]["line_step"]:
+            # a moving line's trend tracks the line, not a price: rank it by how much that move changes the odds of
+            # a bet placed a day ago, so it sits fairly next to price moves
+            delta = line_win_chance("over", 0.0, delta, line_spread(b["m"])) - 0.5
         if abs(delta) >= 0.005:
             movers.append({"b": b, "o": b["outcomes"][idx], "idx": idx, "delta": delta})
     movers.sort(key=lambda x: -abs(x["delta"]))
@@ -5271,15 +5273,8 @@ def market(mid):
             "WHERE lb.market_id = ? ORDER BY CASE WHEN lb.status = 'open' THEN 0 ELSE 1 END, lb.id DESC",
             (mid,),
         ).fetchall()
-        side_totals = {}
         for lb in lb_rows:
-            if lb["status"] == "open":
-                k = (lb["user_id"], lb["side"])
-                side_totals[k] = side_totals.get(k, 0.0) + float(lb["stake"])
-        ml_net_cash = market_line_net_cash(db, mid)
-        for lb in lb_rows:
-            other = max(0.0, side_totals.get((lb["user_id"], lb["side"]), 0.0) - float(lb["stake"])) if lb["status"] == "open" else 0.0
-            cashout = (quote_moving_line_cashout(m, lb, move_line=True, own_other_stake=other, net_cash_in=ml_net_cash)
+            cashout = (quote_moving_line_cashout(m, lb, move_line=True)
                        if lb["status"] == "open" and b["state"] == "open" else None)
             if cashout is not None:
                 cashout["new_line_text"] = line_text(cashout["new_line"], m["ou_unit"])
@@ -5749,19 +5744,12 @@ def portfolio():
         "SELECT lb.*, m.question FROM line_bets lb JOIN markets m ON m.id = lb.market_id "
         "WHERE lb.user_id = ? ORDER BY lb.id DESC", (uid,)
     ).fetchall()
-    port_side_totals = {}
-    for lb in lb_all:
-        if lb["status"] == "open":
-            k = (lb["market_id"], lb["side"])
-            port_side_totals[k] = port_side_totals.get(k, 0.0) + float(lb["stake"])
     for lb in lb_all:
         if lb["market_id"] not in bundles:
             m_row = db.execute("SELECT * FROM markets WHERE id = ?", (lb["market_id"],)).fetchone()
             bundles[lb["market_id"]] = bundle(db, m_row)
         b = bundles[lb["market_id"]]
-        other = max(0.0, port_side_totals.get((lb["market_id"], lb["side"]), 0.0) - float(lb["stake"])) if lb["status"] == "open" else 0.0
-        cashout = (quote_moving_line_cashout(b["m"], lb, move_line=True, own_other_stake=other,
-                                             net_cash_in=market_line_net_cash(db, lb["market_id"]))
+        cashout = (quote_moving_line_cashout(b["m"], lb, move_line=True)
                    if lb["status"] == "open" and b["state"] == "open" else None)
         item = {
             **dict(lb), "b": b,
@@ -9044,8 +9032,8 @@ def admin_edit(mid):
                     db.execute("UPDATE outcomes SET label = ? WHERE id = ?", (label, oid))
             else:
                 b = market_b(len(labels))  # outcome count may have changed
-                db.execute("UPDATE markets SET b = ?, ou_line = ?, ou_unit = ? WHERE id = ?",
-                           (b, ou_line, ou_unit if is_ou else "", mid))
+                db.execute("UPDATE markets SET b = ?, ou_line = ?, ou_unit = ?, line_anchor = ?, line_pressure = 0 "
+                           "WHERE id = ?", (b, ou_line, ou_unit if is_ou else "", ou_line, mid))
                 if [o["label"] for o in outs] != labels:
                     db.execute("DELETE FROM outcomes WHERE market_id = ?", (mid,))
                     for i, label in enumerate(labels):

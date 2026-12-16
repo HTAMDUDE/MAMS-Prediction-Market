@@ -21,6 +21,16 @@
 {%- endif -%}
 {%- endmacro %}
 
+{# A moving line's change in the last day, in the line's own units (a moving line's trend tracks the line). #}
+{% macro line_delta(trend) -%}
+{%- if trend and trend.delta -%}
+{%- set d = trend.delta[0] -%}
+{%- if d|abs >= 0.05 -%}
+<span class="delta {{ 'up' if d > 0 else 'down' }}" title="How far the line moved in the last 24 hours"><span class="arrow">{{ '▲' if d > 0 else '▼' }}</span>{{ '%.1f'|format(d|abs) if d|abs < 100 else (d|abs)|round|int }}</span>
+{%- endif -%}
+{%- endif -%}
+{%- endmacro %}
+
 {# Colour for outcome i: Yes/No markets use the meaning colours, multiple choice uses the outcome palette. #}
 {% macro ocolor(b, i) -%}
 {%- if b.binary -%}{{ 'var(--yes)' if i == 0 else 'var(--no)' }}{%- else -%}var(--c{{ i }}){%- endif -%}
