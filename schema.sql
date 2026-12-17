@@ -248,6 +248,43 @@ CREATE INDEX IF NOT EXISTS idx_loans_due ON loans(status, due_at);
 CREATE INDEX IF NOT EXISTS idx_loans_lender ON loans(lender_id);
 CREATE INDEX IF NOT EXISTS idx_loans_borrower ON loans(borrower_id);
 
+-- Borrower-initiated loan requests: borrowers post what they want without locking any lender's cash;
+-- when a lender clicks Fund, an active row is created in `loans` immediately.
+CREATE TABLE IF NOT EXISTS loan_requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    borrower_id INTEGER NOT NULL REFERENCES users(id),
+    principal   REAL NOT NULL,
+    rate        REAL NOT NULL,
+    days        INTEGER NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'open',  -- open | funded | cancelled
+    loan_id     INTEGER REFERENCES loans(id),
+    created_at  TEXT NOT NULL,
+    closed_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_loan_requests_status ON loan_requests(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_loan_requests_borrower ON loan_requests(borrower_id, status);
+
+-- Optional lender Auto-Lend rule: automatically funds incoming loan requests matching the lender's guardrails.
+CREATE TABLE IF NOT EXISTS loan_auto_rules (
+    user_id      INTEGER PRIMARY KEY REFERENCES users(id),
+    enabled      INTEGER NOT NULL DEFAULT 0,
+    min_rate     REAL NOT NULL DEFAULT 15.0,
+    min_score    INTEGER NOT NULL DEFAULT 650,
+    max_per_loan REAL NOT NULL DEFAULT 500.0,
+    max_days     INTEGER NOT NULL DEFAULT 14,
+    max_total    REAL NOT NULL DEFAULT 1500.0,
+    updated_at   TEXT NOT NULL
+);
+
+-- Persisted weekly leaderboard awards (weekly_winner | weekly_loser | weekly_degen) so earned cosmetics stick.
+CREATE TABLE IF NOT EXISTS user_weekly_awards (
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    award_key  TEXT NOT NULL,
+    awarded_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, award_key)
+);
+
 -- ---- Alt detection (see security.py). None of these tables has a foreign key to users: names are copied in and rows
 -- survive an account being deleted, so a deleted alt's device and IP keep catching the next alt. Times are epoch seconds.
 

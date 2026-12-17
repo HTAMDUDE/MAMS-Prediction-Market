@@ -25,7 +25,7 @@
       <span>Profile Picture</span>
       <div class="avatar-grid" role="radiogroup" aria-label="Profile picture">
         {% for a in custom.avatars %}
-          <label class="avatar-opt {{ 'locked' if not a.unlocked }}" title="{{ a.label }} — {{ a.req }}">
+          <label class="avatar-opt {{ 'locked' if not a.unlocked }} {{ 'has-prog' if a.progress }}" {% if a.progress %}data-progress="{{ a.progress }}"{% endif %} title="{{ a.label }} — {{ a.req }}{% if a.progress %} ({{ a.progress }}){% endif %}">
             <input type="radio" name="profile_avatar" value="{{ a.key }}" {{ 'checked' if a.selected }} {{ 'disabled' if not a.unlocked }}>
             <span class="avatar-tile">
               <span class="avatar-glyph avatar" aria-hidden="true">{{ avatar_icon(a.key, user.username) }}</span>
@@ -40,7 +40,7 @@
       <span>Title <em class="muted">(all titles must be earned)</em></span>
       <div class="title-grid" role="radiogroup" aria-label="Title">
         {% for t in custom.titles %}
-          <label class="title-opt {{ 'locked' if not t.unlocked }}" title="{{ t.req }}">
+          <label class="title-opt {{ 'locked' if not t.unlocked }} {{ 'has-prog' if t.progress }}" {% if t.progress %}data-progress="{{ t.progress }}"{% endif %} title="{{ t.req }}{% if t.progress %} ({{ t.progress }}){% endif %}">
             <input type="radio" name="profile_title" value="{{ t.key }}" {{ 'checked' if t.selected }} {{ 'disabled' if not t.unlocked }}>
             <span class="title-tile">
               <span class="title-pill tc-{{ t.color }}">{{ t.label }}</span>
@@ -54,7 +54,7 @@
       <span>Name Color</span>
       <div class="nc-grid" role="radiogroup" aria-label="Name color">
         {% for nc in custom.name_colors %}
-          <label class="title-opt {{ 'locked' if not nc.unlocked }}" title="{{ nc.req }}">
+          <label class="title-opt {{ 'locked' if not nc.unlocked }} {{ 'has-prog' if nc.progress }}" {% if nc.progress %}data-progress="{{ nc.progress }}"{% endif %} title="{{ nc.req }}{% if nc.progress %} ({{ nc.progress }}){% endif %}">
             <input type="radio" name="profile_name_color" value="{{ nc.key }}" {{ 'checked' if nc.selected }} {{ 'disabled' if not nc.unlocked }}>
             <span class="title-tile">
               <strong class="nc-sample {{ nc.cls }}">{{ user.username }}</strong>
@@ -71,6 +71,12 @@
       {% endif %}
     </div>
   </form>
+  {% if custom.trophies %}
+  <div class="rebirth-box" style="margin-top:16px;padding:14px 16px;border-radius:var(--r-md);border:1px solid color-mix(in srgb, var(--gold) 50%, var(--line));background:color-mix(in srgb, var(--gold) 8%, var(--surface-2));">
+    <strong>∞ Rank 0 · 🏆×{{ custom.trophies }} Millionaire Troph{{ 'y' if custom.trophies == 1 else 'ies' }}</strong>
+    <p class="muted small" style="margin:4px 0 0;">You've crossed Ⓜ1,000,000 and earned permanent Rank 0 status on the leaderboard (each trophy vaults Ⓜ900,000 and returns cash to Ⓜ100,000).</p>
+  </div>
+  {% endif %}
 </div>
 {% endif %}
 
