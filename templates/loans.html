@@ -99,6 +99,114 @@
   {% else %}<p class="muted">No offers right now.</p>{% endif %}
 </div>
 
+<div class="card" id="requests">
+  <h2>Open loan requests</h2>
+  <p class="muted small">Borrowers asking for a loan. Funding a request lends your cash immediately — no waiting with money locked in an offer.</p>
+  {% if open_requests %}
+  <div class="table-scroll">
+  <table class="table stack-mobile">
+    <thead><tr><th>Borrower</th><th class="num">Amount</th><th class="num">Interest</th><th class="num">You'd get back</th><th class="num">Days</th><th></th></tr></thead>
+    <tbody>
+    {% for r in open_requests %}
+      {% set cant_fund = borrowing or (user.balance < r.principal) %}
+      <tr>
+        <td data-label="Borrower"><a href="{{ url_for('public_profile', username=r.borrower) }}"><b>{{ r.borrower }}</b></a>
+          {% if records.get(r.borrower_id) %}{% set rec = records[r.borrower_id] %}<div class="muted small" title="Loans this player has taken before">{% if scores.get(r.borrower_id) %}<a href="{{ url_for('user_credit', username=r.borrower) }}">{{ pill(scores[r.borrower_id].score, scores[r.borrower_id].tier) }}</a> {% endif %}{{ rec.ontime }} on time · {{ rec.late }} late · {{ rec.default }} in default</div>{% endif %}
+          {% if r.note %}<div class="muted small">“{{ r.note }}”</div>{% endif %}</td>
+        <td class="num" data-label="Amount">Ⓜ{{ r.principal|money }}</td>
+        <td class="num up" data-label="Interest">{{ '%g'|format(r.rate) }}%</td>
+        <td class="num" data-label="You'd get back">Ⓜ{{ owed_total(r.principal, r.rate)|money }}</td>
+        <td class="num" data-label="Days">{{ r.days }}</td>
+        <td>
+          <form method="post" action="{{ url_for('loan_request_fund', rid=r.id) }}" data-confirm="Lend Ⓜ{{ r.principal|money }} to {{ r.borrower }} at {{ '%g'|format(r.rate) }}%? They'll owe you Ⓜ{{ owed_total(r.principal, r.rate)|money }} within {{ r.days }} days.">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-small" {% if cant_fund %}disabled aria-disabled="true" title="{{ 'Pay off your active loans before lending' if borrowing else 'Not enough cash on hand' }}"{% endif %}>Fund</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<p class="muted">No open loan requests right now.</p>{% endif %}
+</div>
+
+<div class="card" id="request-loan">
+  <h2>Request a loan</h2>
+  <p class="muted small">Tell lenders how much you want, what interest you'll pay, and how many days you need. Anyone with cash can fund it right away.</p>
+  <form method="post" action="{{ url_for('loan_request_create') }}" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="row">
+      <div class="stack"><label for="req-amount">Amount (Ⓜ)</label>
+        <input id="req-amount" type="number" name="amount" min="{{ LOAN_MIN }}" step="0.01" max="{{ borrow_room if borrow_room > LOAN_MIN else '' }}" required></div>
+      <div class="stack"><label for="req-rate">Interest you'll pay (%)</label>
+        <input id="req-rate" type="number" name="rate" min="0" max="{{ LOAN_MAX_RATE|int }}" step="0.1" value="10" required></div>
+      <div class="stack"><label for="req-days">Pay back within (days)</label>
+        <input id="req-days" type="number" name="days" min="1" max="{{ LOAN_MAX_DAYS }}" step="1" value="7" required></div>
+    </div>
+    <label for="req-note">Note (optional)</label>
+    <input id="req-note" type="text" name="note" maxlength="120" placeholder="e.g. for the physics test market">
+    <button class="btn">Post loan request</button>
+  </form>
+  {% if my_requests %}
+  <div class="table-scroll" style="margin-top: 14px;">
+  <table class="table stack-mobile">
+    <thead><tr><th>Your open requests</th><th class="num">Amount</th><th class="num">Interest</th><th class="num">You'd pay back</th><th class="num">Days</th><th></th></tr></thead>
+    <tbody>
+    {% for r in my_requests %}
+      <tr>
+        <td data-label="Request">{{ r.note or 'Open request' }}</td>
+        <td class="num" data-label="Amount">Ⓜ{{ r.principal|money }}</td>
+        <td class="num" data-label="Interest">{{ '%g'|format(r.rate) }}%</td>
+        <td class="num" data-label="You'd pay back">Ⓜ{{ owed_total(r.principal, r.rate)|money }}</td>
+        <td class="num" data-label="Days">{{ r.days }}</td>
+        <td>
+          <form method="post" action="{{ url_for('loan_request_cancel', rid=r.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn btn-small btn-ghost">Cancel</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card" id="auto-lend">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+    <h2 style="margin:0;">Auto-lend (Auto-invest)</h2>
+    {% if auto_rule and auto_rule.enabled %}
+      <span class="status status-approved">ON · ≥ {{ '%g'|format(auto_rule.min_rate) }}% · {{ auto_rule.min_score }}+ score · up to Ⓜ{{ auto_rule.max_total|money }}</span>
+    {% else %}
+      <span class="status status-pending">OFF</span>
+    {% endif %}
+  </div>
+  <p class="muted small">Automatically fund incoming loan requests that meet your rules — your cash stays 100% free to trade until a matching request is posted.</p>
+  <form method="post" action="{{ url_for('loan_auto_save') }}" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="row">
+      <div class="stack"><label for="al-rate">Min interest (%)</label>
+        <input id="al-rate" type="number" name="min_rate" min="0" max="{{ LOAN_MAX_RATE|int }}" step="0.1" value="{{ auto_rule.min_rate if auto_rule else 15 }}" required></div>
+      <div class="stack"><label for="al-score">Min credit score</label>
+        <input id="al-score" type="number" name="min_score" min="300" max="850" step="1" value="{{ auto_rule.min_score if auto_rule else 650 }}" required></div>
+      <div class="stack"><label for="al-per">Max per loan (Ⓜ)</label>
+        <input id="al-per" type="number" name="max_per_loan" min="{{ LOAN_MIN }}" step="1" value="{{ auto_rule.max_per_loan|int if auto_rule else 500 }}" required></div>
+      <div class="stack"><label for="al-total">Max total active lent (Ⓜ)</label>
+        <input id="al-total" type="number" name="max_total" min="{{ LOAN_MIN }}" step="1" value="{{ auto_rule.max_total|int if auto_rule else 1500 }}" required></div>
+      <div class="stack"><label for="al-days">Max days</label>
+        <input id="al-days" type="number" name="max_days" min="1" max="{{ LOAN_MAX_DAYS }}" step="1" value="{{ auto_rule.max_days if auto_rule else 14 }}" required></div>
+    </div>
+    <div class="row-actions">
+      <button class="btn">{{ 'Update Auto-lend' if (auto_rule and auto_rule.enabled) else 'Turn on Auto-lend' }}</button>
+      {% if auto_rule and auto_rule.enabled %}
+        <button class="btn btn-ghost" name="disable" value="1">Turn off</button>
+      {% endif %}
+    </div>
+  </form>
+</div>
+
 <div class="card" id="lend">
   <h2>Lend money</h2>
   <p class="muted small">Not sure who to lend to? <a href="{{ url_for('loan_borrowers') }}">Browse borrowers by credit score</a>,

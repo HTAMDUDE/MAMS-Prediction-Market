@@ -110,6 +110,22 @@
     loan that's overdue or in default caps your score. The score sets how much you can borrow, and lenders can require
     a minimum score or browse borrowers by score. See yours, and what's moving it, on your <a href="{{ url_for('my_credit') if user else url_for('login') }}">credit report</a>.</p>
 
+  <h2 id="income-tax">Income tax</h2>
+  <p>Every Friday, just before the lottery draw, players pay tax on what they gained that week: how far their net
+    worth rose above the level they were last taxed at. A losing week isn't taxed, and you have to win it back before
+    you're taxed again. Open bets count at what they'd sell for, so holding instead of cashing out doesn't avoid it.
+    The rates are marginal: each one applies only to the part of the week's gain inside its bracket.</p>
+  <ul>
+    {% set ns = namespace(low=0) %}
+    {% for top, rate in INCOME_TAX_BRACKETS %}
+    <li>{% if top %}Ⓜ{{ ns.low|int|money }} to Ⓜ{{ top|int|money }}{% else %}Over Ⓜ{{ ns.low|int|money }}{% endif %}: <b>{{ (rate * 100)|int }}%</b></li>
+    {% if top %}{% set ns.low = top %}{% endif %}
+    {% endfor %}
+  </ul>
+  <p>A Ⓜ20,000 week pays Ⓜ{{ tax_example|money }}. {{ (INCOME_TAX_REBATE_SHARE * 100)|int }}% of everything collected is split
+    equally among the poorest quarter of active players, and the rest goes into the <a href="{{ url_for('lottery') }}#income-tax">lottery pot</a>.
+    If your cash is tied up in bets, you pay what you can and the rest is due the next Friday.</p>
+
   <h2>Read the rules, not just the title</h2>
   <p>A market called “Will the bill pass?” might really mean “signed into law by December 31” or “passed by the House”.
     Many arguments come from people betting on the title without reading the rules. Every market has a <b>Rules</b>

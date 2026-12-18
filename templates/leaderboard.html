@@ -9,13 +9,14 @@
   </div>
   {% if board|selectattr('is_me')|list %}<a class="btn btn-small btn-ghost" href="#me">Jump to me ↓</a>{% endif %}
 </div>
+
 {% if board|length >= 3 %}
 <div class="podium" aria-label="Top three">
-  {% for row in board[:3] %}
-    <div class="podium-spot rise p{{ loop.index }} {{ 'me' if row.is_me }}" style="--i: {{ 3 - loop.index }}">
-      <div class="podium-medal" aria-hidden="true">{{ ['🥇', '🥈', '🥉'][loop.index0] }}</div>
-      <a class="podium-avatar avatar p-rank-{{ loop.index }}" href="{{ url_for('public_profile', username=row.username) }}" aria-label="{{ row.username }}'s profile">{{ avatar_icon(row.avatar_key, row.username) }}</a>
-      <div class="podium-name"><a class="lb-link {{ row.name_color }}" href="{{ url_for('public_profile', username=row.username) }}">{{ row.username }}</a></div>
+    {% for row in board[:3] %}
+      <div class="podium-spot rise p{{ loop.index }} {{ 'me' if row.is_me }}" style="--i: {{ 3 - loop.index }}">
+        <div class="podium-medal" aria-hidden="true">{{ ['🥇', '🥈', '🥉'][loop.index0] }}</div>
+        <a class="podium-avatar avatar p-rank-{{ loop.index }}" href="{{ url_for('public_profile', username=row.username) }}" aria-label="{{ row.username }}'s profile">{{ avatar_icon(row.avatar_key, row.username) }}</a>
+        <div class="podium-name"><a class="lb-link {{ row.name_color }}" href="{{ url_for('public_profile', username=row.username) }}">{{ row.username }}</a></div>
       {% if row.title %}<div class="title-pill tc-{{ row.title_color }}" title="{{ row.title_req }}">{{ row.title }}</div>{% endif %}
       <div class="podium-worth">Ⓜ{{ row.worth|money }}</div>
       <div class="muted small">{{ row.trades }} trade{{ '' if row.trades == 1 else 's' }}</div>
@@ -31,7 +32,7 @@
     <tbody>
     {% for row in board %}
       <tr class="{{ 'me' if row.is_me }}" {% if row.is_me %}id="me"{% endif %}>
-        <td class="rank">{% if loop.index == 1 %}🥇{% elif loop.index == 2 %}🥈{% elif loop.index == 3 %}🥉{% else %}{{ loop.index }}{% endif %}</td>
+        <td class="rank">{% if row.rank == 1 %}🥇{% elif row.rank == 2 %}🥈{% elif row.rank == 3 %}🥉{% else %}{{ row.rank }}{% endif %}</td>
         <td>
           <div class="lb-trader">
             <a class="avatar sm" href="{{ url_for('public_profile', username=row.username) }}" aria-hidden="true">{{ avatar_icon(row.avatar_key, row.username) }}</a>
@@ -53,4 +54,51 @@
   </div>
   {% else %}<p class="muted">Nobody has signed up yet.</p>{% endif %}
 </div>
+
+{% if weekly and (weekly.winner or weekly.loser or weekly.degen) %}
+<div class="card" id="weekly-stats">
+  <h2>Weekly spotlight <span class="muted small" style="font-weight:500;">· last 7 days</span></h2>
+  <div class="weekly-stats-grid">
+    <div class="weekly-stat-box ws-win">
+      <div class="weekly-stat-head"><span>🏆 Biggest Weekly Winner</span></div>
+      {% if weekly.winner %}
+        <div class="weekly-stat-who">
+          <a class="avatar sm" href="{{ url_for('public_profile', username=weekly.winner.username) }}">{{ avatar_icon(weekly.winner.avatar_key, weekly.winner.username) }}</a>
+          <div>
+            <a class="lb-link {{ weekly.winner.name_color }}" href="{{ url_for('public_profile', username=weekly.winner.username) }}"><b>{{ weekly.winner.username }}</b></a>
+            {% if weekly.winner.title %}<span class="title-pill tc-{{ weekly.winner.title_color }}">{{ weekly.winner.title }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="weekly-stat-val up">+Ⓜ{{ weekly.winner.value|money }}</div>
+      {% else %}<p class="muted small">No weekly winner yet.</p>{% endif %}
+    </div>
+    <div class="weekly-stat-box ws-loss">
+      <div class="weekly-stat-head"><span>📉 Biggest Weekly Loser</span></div>
+      {% if weekly.loser %}
+        <div class="weekly-stat-who">
+          <a class="avatar sm" href="{{ url_for('public_profile', username=weekly.loser.username) }}">{{ avatar_icon(weekly.loser.avatar_key, weekly.loser.username) }}</a>
+          <div>
+            <a class="lb-link {{ weekly.loser.name_color }}" href="{{ url_for('public_profile', username=weekly.loser.username) }}"><b>{{ weekly.loser.username }}</b></a>
+            {% if weekly.loser.title %}<span class="title-pill tc-{{ weekly.loser.title_color }}">{{ weekly.loser.title }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="weekly-stat-val down">−Ⓜ{{ (weekly.loser.value|abs)|money }}</div>
+      {% else %}<p class="muted small">Nobody down this week yet.</p>{% endif %}
+    </div>
+    <div class="weekly-stat-box ws-degen">
+      <div class="weekly-stat-head"><span>🎰 Biggest Degen</span></div>
+      {% if weekly.degen %}
+        <div class="weekly-stat-who">
+          <a class="avatar sm" href="{{ url_for('public_profile', username=weekly.degen.username) }}">{{ avatar_icon(weekly.degen.avatar_key, weekly.degen.username) }}</a>
+          <div>
+            <a class="lb-link {{ weekly.degen.name_color }}" href="{{ url_for('public_profile', username=weekly.degen.username) }}"><b>{{ weekly.degen.username }}</b></a>
+            {% if weekly.degen.title %}<span class="title-pill tc-{{ weekly.degen.title_color }}">{{ weekly.degen.title }}</span>{% endif %}
+          </div>
+        </div>
+        <div class="weekly-stat-val">Ⓜ{{ weekly.degen.value|money }} <span class="muted small" style="font-weight:500;">gambled / lotto</span></div>
+      {% else %}<p class="muted small">No casino or lottery spend this week yet.</p>{% endif %}
+    </div>
+  </div>
+</div>
+{% endif %}
 {% endblock %}

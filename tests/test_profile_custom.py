@@ -51,8 +51,10 @@ def login(client, username):
 
 def test_even_grids_no_overlap_and_no_default_titles_or_extra_default_pfps():
     assert len(appmod.PROFILE_TITLES) == 16
-    assert len(appmod.PROFILE_AVATARS) == 16
-    assert len(appmod.PROFILE_NAME_COLORS) == 8
+    assert len(appmod.PROFILE_AVATARS) == 20
+    assert len(appmod.PROFILE_NAME_COLORS) == 12
+    # Every title has a distinct color class
+    assert len({col for _, _, col, _, _ in appmod.PROFILE_TITLES}) == 16
     # Zero default titles; only Initial ("") is default for avatars and Default ("") for name colors
     assert all(ach is not None for _, _, _, _, ach in appmod.PROFILE_TITLES)
     assert [k for k, _, _, ach in appmod.PROFILE_AVATARS if ach is None] == [""]

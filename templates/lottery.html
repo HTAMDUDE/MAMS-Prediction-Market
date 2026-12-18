@@ -35,6 +35,7 @@
     {% if user and user.is_admin %}<span>Tickets sold: <b>{{ sold }}</b> (Ⓜ{{ draw.ticket_sales|money }}, admins only)</span>{% endif %}
     <span>Fees: <b>Ⓜ{{ draw.fee_inflows|money }}</b></span>
     {% if draw.casino_inflows %}<span>Casino losses: <b>Ⓜ{{ draw.casino_inflows|money }}</b></span>{% endif %}
+    {% if draw.tax_inflows %}<span>Income tax: <b>Ⓜ{{ draw.tax_inflows|money }}</b></span>{% endif %}
     {% if draw.admin_adjust %}<span>Admin adjustments: <b>{{ draw.admin_adjust|signed_money }}</b></span>{% endif %}
     {% if draw.market_id %}<span><a href="{{ url_for('market', mid=draw.market_id) }}">Bet on whether the jackpot is won this week →</a></span>{% endif %}
   </div>
@@ -48,7 +49,9 @@
 
 <div class="lottery-grid">
   <div class="card">
-    <h2>Buy tickets <span class="muted small">Ⓜ{{ LOTTERY_TICKET_PRICE|int }} each</span></h2>
+    <h2>Buy tickets <span class="muted small">next one Ⓜ{{ next_price|money }}</span></h2>
+    <p class="muted small">A ticket costs Ⓜ{{ LOTTERY_BASE_PRICE|int }} or {{ '%g'|format(LOTTERY_POT_PRICE_RATE * 100) }}% of the pot,
+      whichever is more, plus {{ '%g'|format(LOTTERY_HOLD_PRICE_RATE * 100) }}% for every ticket you already hold this week.</p>
     {% if not user %}
       <p class="muted">Log in to buy weekly lottery tickets.</p>
       <a class="btn" href="{{ url_for('login', next=url_for('lottery')) }}">Log in</a>
@@ -60,9 +63,9 @@
       <p class="muted small">
         You hold <b>{{ my_tickets|length }}</b> of your {{ LOTTERY_MAX_PER_USER }}-ticket weekly limit.
         Own cash available (excluding loans): <b>Ⓜ{{ my_own_cash|money }}</b>.
-        Each open ticket counts as <b>Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}</b> on the leaderboard until drawn.
+        Each open ticket sells back for, and counts on the leaderboard at, <b>half what it cost</b> until drawn.
       </p>
-      <form method="post" action="{{ url_for('lottery_buy') }}" class="stack" data-lottery-form data-price="{{ LOTTERY_TICKET_PRICE }}" data-max="{{ max_buy_now }}">
+      <form method="post" action="{{ url_for('lottery_buy') }}" class="stack" data-lottery-form data-prices="{{ price_schedule|tojson|forceescape }}" data-max="{{ max_buy_now }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="field">
           <label for="ticket-count">Number of tickets (max {{ max_buy_now }})</label>
@@ -76,7 +79,7 @@
           <button type="button" data-lottery-add="5" {% if max_buy_now <= 0 %}disabled{% endif %}>+5</button>
           <button type="button" data-lottery-add="10" {% if max_buy_now <= 0 %}disabled{% endif %}>+10</button>
         </div>
-        <button class="btn btn-block btn-buy lottery-buy-btn" id="lottery-buy-btn" {% if max_buy_now <= 0 %}disabled{% endif %}>Buy 1 random ticket · Ⓜ{{ LOTTERY_TICKET_PRICE|int }}</button>
+        <button class="btn btn-block btn-buy lottery-buy-btn" id="lottery-buy-btn" {% if max_buy_now <= 0 %}disabled{% endif %}>Buy 1 random ticket · Ⓜ{{ next_price|money }}</button>
       </form>
     {% endif %}
   </div>
@@ -86,11 +89,11 @@
       <h2>Your tickets this week <span class="muted small">{{ my_tickets|length }}</span></h2>
       {% if user and my_tickets|length > 1 %}
       <form method="post" action="{{ url_for('lottery_sell_bulk') }}"
-            data-confirm="Sell all {{ my_tickets|length }} of your open lottery tickets back for Ⓜ{{ (my_tickets|length * LOTTERY_TICKET_BOOK_VALUE)|money }}?"
-            data-confirm-title="Sell all lottery tickets?" data-confirm-label="Sell all (Ⓜ{{ (my_tickets|length * LOTTERY_TICKET_BOOK_VALUE)|int }})">
+            data-confirm="Sell all {{ my_tickets|length }} of your open lottery tickets back for Ⓜ{{ my_sellback_total|money }}?"
+            data-confirm-title="Sell all lottery tickets?" data-confirm-label="Sell all (Ⓜ{{ my_sellback_total|money }})">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="mode" value="all">
-        <button class="btn btn-small btn-danger">Sell all (Ⓜ{{ (my_tickets|length * LOTTERY_TICKET_BOOK_VALUE)|int }})</button>
+        <button class="btn btn-small btn-danger">Sell all (Ⓜ{{ my_sellback_total|money }})</button>
       </form>
       {% endif %}
     </div>
@@ -98,7 +101,7 @@
       <p class="muted">Log in to see your tickets.</p>
     {% elif my_tickets %}
       {% if my_tickets|length > 1 %}
-      <form id="bulk-sell-form" method="post" action="{{ url_for('lottery_sell_bulk') }}" class="row" style="margin-bottom: 10px; align-items: center; gap: 10px;" data-bulk-sell-form data-sell-price="{{ LOTTERY_TICKET_BOOK_VALUE }}">
+      <form id="bulk-sell-form" method="post" action="{{ url_for('lottery_sell_bulk') }}" class="row" style="margin-bottom: 10px; align-items: center; gap: 10px;" data-bulk-sell-form>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label class="small muted" style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
           <input type="checkbox" data-bulk-select-all> Select all
@@ -110,17 +113,17 @@
         {% for t in my_tickets %}
           <div class="ticket-chip">
             {% if my_tickets|length > 1 %}
-              <input type="checkbox" name="ticket_ids" value="{{ t.id }}" form="bulk-sell-form" aria-label="Select ticket {{ fmt_code(t.code) }}">
+              <input type="checkbox" name="ticket_ids" value="{{ t.id }}" data-sell="{{ sellback(t.price) }}" form="bulk-sell-form" aria-label="Select ticket {{ fmt_code(t.code) }}">
             {% endif %}
             <div class="lottery-balls sm">
               {% for ch in t.code %}<span class="ball">{{ ch }}</span>{% endfor %}
             </div>
-            <span class="muted small">#{{ t.id }} · {{ t.created_at|ago }}</span>
+            <span class="muted small">#{{ t.id }} · paid Ⓜ{{ t.price|money }} · {{ t.created_at|ago }}</span>
             <form method="post" action="{{ url_for('lottery_sell_ticket', tid=t.id) }}" class="inline"
-                  data-confirm="Sell ticket {{ fmt_code(t.code) }} back for Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}?"
-                  data-confirm-title="Sell lottery ticket?" data-confirm-label="Sell for Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}">
+                  data-confirm="Sell ticket {{ fmt_code(t.code) }} back for Ⓜ{{ sellback(t.price)|money }}?"
+                  data-confirm-title="Sell lottery ticket?" data-confirm-label="Sell for Ⓜ{{ sellback(t.price)|money }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <button class="btn btn-small btn-ghost">Sell Ⓜ{{ LOTTERY_TICKET_BOOK_VALUE|int }}</button>
+              <button class="btn btn-small btn-ghost">Sell Ⓜ{{ sellback(t.price)|money }}</button>
             </form>
           </div>
         {% endfor %}
@@ -129,6 +132,27 @@
       <p class="muted">You haven't bought any tickets for this week's draw yet.</p>
     {% endif %}
   </div>
+</div>
+
+<div class="card" id="income-tax">
+  <h2>Income tax <span class="muted small">collected Fridays just before the draw</span></h2>
+  <p class="muted small">Each week you pay tax on how much your net worth rose above where it was last taxed (a losing
+    week isn't taxed, and has to be won back first). Each rate applies only to the part of the gain in its bracket.
+    {{ (INCOME_TAX_REBATE_SHARE * 100)|int }}% of what's collected is split among the poorest quarter of active players;
+    the rest goes into this pot.</p>
+  <table class="table">
+    <thead><tr><th>Weekly gain</th><th class="num">Rate</th></tr></thead>
+    <tbody>
+      {% set ns = namespace(low=0) %}
+      {% for top, rate in INCOME_TAX_BRACKETS %}
+      <tr><td>{% if top %}Ⓜ{{ ns.low|int|money }} – Ⓜ{{ top|int|money }}{% else %}Over Ⓜ{{ ns.low|int|money }}{% endif %}</td>
+        <td class="num">{{ (rate * 100)|int }}%</td></tr>
+      {% if top %}{% set ns.low = top %}{% endif %}
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if user %}<p class="small">Your gain so far this week: <b>Ⓜ{{ tax_gain|money }}</b> · tax if it stays there:
+    <b>Ⓜ{{ tax_due|money }}</b></p>{% endif %}
 </div>
 
 {% if last_draw %}

@@ -114,8 +114,15 @@ LOAN_LATE_FEE = 0.10        # added to what's still owed when a loan goes past i
 LOTTERY_DIGITS = "12345678"
 LOTTERY_LEN = 3
 LOTTERY_ALL_CODES = tuple("".join(p) for p in itertools.permutations(LOTTERY_DIGITS, LOTTERY_LEN))
-LOTTERY_TICKET_PRICE = 100.0
-LOTTERY_TICKET_BOOK_VALUE = 50.0  # each open ticket counts as Ⓜ50 in net worth / leaderboard until drawn
+# A ticket's price scales with the pot (a big pot makes each ticket worth more, so it costs more) and with how many
+# tickets the buyer already holds this week (each one adds LOTTERY_HOLD_PRICE_RATE to the next one's price), so the
+# rich can't just buy up the 336 numbers. Within one purchase every ticket is priced in turn, so buying 10 at once
+# costs the same as buying them one at a time.
+LOTTERY_BASE_PRICE = 100.0         # the lowest a ticket ever costs
+LOTTERY_POT_PRICE_RATE = 1 / 250   # ...or 0.4% of the pot, whichever is more (a full set of 336 then costs more than
+                                   # the pot, so tickets stay a gamble rather than a sure thing)
+LOTTERY_HOLD_PRICE_RATE = 0.03     # +3% of that per ticket already held this week
+LOTTERY_SELLBACK_SHARE = 0.5       # an open ticket sells back for (and counts in net worth at) half what it cost
 # Prizes come only out of the pot (ticket sales, fees with nobody else to go to, rollovers): no money is created.
 # Each winning tier gets this share of the pot, split equally among its winning tickets; a tier nobody wins rolls
 # its share over to next week.
@@ -349,7 +356,9 @@ NEW_COLUMNS = {
               ("email_canonical", "TEXT"), ("held", "INTEGER NOT NULL DEFAULT 0"),
               ("profile_title", "TEXT NOT NULL DEFAULT ''"),
               ("profile_avatar", "TEXT NOT NULL DEFAULT ''"),
-              ("profile_name_color", "TEXT NOT NULL DEFAULT ''")],
+              ("profile_name_color", "TEXT NOT NULL DEFAULT ''"),
+              # net worth already taxed (see collect_income_tax); NULL until first seen
+              ("tax_mark", "REAL")],
     "comments": [("hidden", "INTEGER NOT NULL DEFAULT 0")],
     "login_challenges": [("email", "TEXT")],  # the address being confirmed
     "markets": [("rules_source", "TEXT NOT NULL DEFAULT ''"), ("rules_otherwise", "TEXT NOT NULL DEFAULT ''"),
@@ -382,7 +391,8 @@ NEW_COLUMNS = {
     "limit_orders": [("side", "TEXT NOT NULL DEFAULT 'for'"), ("target_line", "REAL")],
     "lottery_draws": [("market_id", "INTEGER REFERENCES markets(id)"),
                       ("casino_inflows", "REAL NOT NULL DEFAULT 0"),
-                      ("casino_net", "REAL NOT NULL DEFAULT 0")],  # net house profit (bet - payout) this draw
+                      ("casino_net", "REAL NOT NULL DEFAULT 0"),  # net house profit (bet - payout) this draw
+                      ("tax_inflows", "REAL NOT NULL DEFAULT 0")],  # income tax paid into this draw
     # min_score: an offer only borrowers with at least this credit score may take
     "loans": [("min_score", "INTEGER"),
               # late_at: when the first late fee was added; penalty: all late fees so far; late_fees: how many
@@ -607,13 +617,34 @@ def ensure_open_lottery_draw(db, starting_pot=None):
     return db.execute("SELECT * FROM lottery_draws WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
+def lottery_ticket_price(pot, held):
+    """What the next ticket costs someone who already holds `held` tickets this week, with `pot` in the pot."""
+    base = max(LOTTERY_BASE_PRICE, float(pot) * LOTTERY_POT_PRICE_RATE)
+    return cents(base * (1 + LOTTERY_HOLD_PRICE_RATE * held))
+
+
+def lottery_price_schedule(pot, held, count):
+    """Prices of the next `count` tickets, one after another (each sale adds to the pot and to what's held)."""
+    prices, pot = [], float(pot)
+    for i in range(max(0, count)):
+        p = lottery_ticket_price(pot, held + i)
+        prices.append(p)
+        pot += p
+    return prices
+
+
+def lottery_sellback(price):
+    return floor_cents(float(price) * LOTTERY_SELLBACK_SHARE)
+
+
 def add_to_lottery_pot(db, amount, source="fee"):
     """Add `amount` to the active lottery draw's pot. Call inside a transaction (or standalone)."""
     amt = cents(amount)
     if amt < 0.01:
         return
     draw = ensure_open_lottery_draw(db)
-    col = {"ticket": "ticket_sales", "admin": "admin_adjust", "casino": "casino_inflows"}.get(source, "fee_inflows")
+    col = {"ticket": "ticket_sales", "admin": "admin_adjust", "casino": "casino_inflows",
+           "tax": "tax_inflows"}.get(source, "fee_inflows")
     db.execute(
         f"UPDATE lottery_draws SET pot = ROUND(pot + ?, 2), {col} = ROUND({col} + ?, 2) WHERE id = ?",
         (amt, amt, draw["id"]),
@@ -1680,8 +1711,8 @@ def _compute_net_worths(db):
             worth[l["lender_id"]] = worth.get(l["lender_id"], 0) + l["owed"]
             worth[l["borrower_id"]] = worth.get(l["borrower_id"], 0) - l["owed"]
     # open (un-evaluated) lottery tickets count as Ⓜ50 each in net worth / leaderboard
-    for r in db.execute("SELECT user_id, COUNT(*) AS n FROM lottery_tickets WHERE status = 'open' GROUP BY user_id"):
-        worth[r["user_id"]] = worth.get(r["user_id"], 0) + r["n"] * LOTTERY_TICKET_BOOK_VALUE
+    for r in db.execute("SELECT user_id, SUM(price) AS paid FROM lottery_tickets WHERE status = 'open' GROUP BY user_id"):
+        worth[r["user_id"]] = worth.get(r["user_id"], 0) + lottery_sellback(r["paid"])
     # a blackjack hand being played counts at what was bet on it
     for r in db.execute("SELECT user_id, SUM(bet) AS bet FROM casino_games WHERE status = 'open' GROUP BY user_id"):
         worth[r["user_id"]] = worth.get(r["user_id"], 0) + r["bet"]
@@ -3472,6 +3503,7 @@ def _run_housekeeping(db):
     collect_overdue_loans(db)
     maybe_check_stocks(db)
     settle_black_friday(db)
+    set_missing_tax_marks(db)
     settle_due_lottery(db)
 
 
@@ -4455,53 +4487,61 @@ def send_email_code(db, user_id, username, email):
 # and 8 Name Colors (4x2, Default + 7 unlockables up to Invisible) — ZERO overlapping criteria!
 
 PROFILE_TITLES = [
-    # (key, label, color, requirement, achievement_key)
-    ("degenerate",    "Degenerate",      "crimson", "Play 100+ casino games and lose Ⓜ1,000+ net in the casino", "degenerate"),
-    ("quant",         "Quant",           "indigo",  "Lose money on 5+ resolved markets (still calls it alpha)", "quant"),
-    ("lotto_win",     "Lucky Ticket",    "emerald", "Win 3+ weekly lottery prizes", "lotto_win"),
-    ("lotto_jackpot", "Jackpot Winner",  "gold",    "Win the weekly lottery jackpot", "lotto_jackpot"),
-    ("casino_1k",     "High Roller",     "crimson", "Win Ⓜ1,500+ on a single casino game", "casino_1k"),
-    ("casino_25x",    "House Breaker",   "violet",  "Hit a 25×+ multiplier in the casino", "casino_25x"),
-    ("underdog",      "Longshot Oracle", "cyan",    "Win a market bought at under 10% odds", "underdog"),
-    ("proposer_2",    "Market Maker",    "teal",    "Have 2+ proposed markets approved", "proposer_2"),
-    ("trades_50",     "Day Trader",      "blue",    "Place 50+ market trades", "trades_50"),
-    ("banker",        "Campus Banker",   "emerald", "Have 3+ loans repaid to you as lender", "banker"),
-    ("donor",         "Lottery Sponsor", "rose",    "Lose Ⓜ2,500+ net in the casino", "donor"),
-    ("broke",         "Down Bad",        "slate",   "Drop below Ⓜ25 balance at any point", "broke"),
-    ("debtor",        "Overleveraged",   "amber",   "Borrow Ⓜ3,000+ total in loans", "debtor"),
-    ("paper_hands",   "Paper Hands",     "orange",  "Sell or cash out early 15+ times", "paper_hands"),
-    ("contrarian",    "Contrarian",      "purple",  "Place 15+ Against bets in multiple-choice markets", "contrarian"),
-    ("streak_hunter", "Streak Hunter",   "gold",    "Hit a 6+ streak in Hi-Lo or 7+ safe tiles in Mines", "streak_hunter"),
+    # (key, label, color, requirement, achievement_key) — 16 titles (4x4), each with its own distinct color
+    ("degenerate",    "Degenerate",      "c0",  "Play 100+ casino games and lose Ⓜ1,000+ net in the casino", "degenerate"),
+    ("quant",         "Quant",           "c1",  "Lose money on 5+ resolved markets (still calls it alpha)", "quant"),
+    ("lotto_win",     "Lucky Ticket",    "c2",  "Win 3+ weekly lottery prizes", "lotto_win"),
+    ("lotto_jackpot", "Jackpot Winner",  "c3",  "Win the weekly lottery jackpot", "lotto_jackpot"),
+    ("casino_1k",     "High Roller",     "c4",  "Win Ⓜ1,500+ on a single casino game", "casino_1k"),
+    ("casino_25x",    "House Breaker",   "c5",  "Hit a 25×+ multiplier in the casino", "casino_25x"),
+    ("underdog",      "Longshot Oracle", "c6",  "Win a market bought at under 10% odds", "underdog"),
+    ("proposer_2",    "Market Maker",    "c7",  "Have 2+ proposed markets approved", "proposer_2"),
+    ("trades_50",     "Day Trader",      "c8",  "Place 50+ market trades", "trades_50"),
+    ("weekly_winner", "Weekly MVP",      "c9",  "Weekly Award: Biggest weekly winner on the leaderboard", "weekly_winner"),
+    ("donor",         "Lottery Sponsor", "c10", "Lose Ⓜ2,500+ net in the casino", "donor"),
+    ("broke",         "Down Bad",        "c11", "Drop below Ⓜ25 balance at any point", "broke"),
+    ("debtor",        "Overleveraged",   "c12", "Borrow Ⓜ3,000+ total in loans", "debtor"),
+    ("paper_hands",   "Paper Hands",     "c13", "Sell or cash out early 15+ times", "paper_hands"),
+    ("contrarian",    "Contrarian",      "c14", "Place 15+ Against bets in multiple-choice markets", "contrarian"),
+    ("streak_hunter", "Streak Hunter",   "c15", "Hit a 6+ streak in Hi-Lo or 7+ safe tiles in Mines", "streak_hunter"),
 ]
 
 PROFILE_AVATARS = [
-    # (key, label, requirement, achievement_key_or_None) — rendered via vector SVG macro `avatar_icon`
-    ("",               "Initial",     "Default", None),
-    ("av_owl",         "MAMS Goat",   "Place 10+ market trades", "trades_10"),
-    ("av_bull",        "Wall St Bull","Win 5+ resolved markets", "wins_5"),
-    ("av_bolt",        "Lightning",   "Have 5+ limit orders fill", "limit_5"),
-    ("av_2k",          "Stack",       "Reach Ⓜ2,500 net worth", "nw_2k"),
-    ("av_5k",          "Flame",       "Reach Ⓜ5,000 net worth", "nw_5k"),
-    ("av_10k",         "Whale",       "Reach Ⓜ10,000 net worth", "nw_10k"),
+    # (key, label, requirement, achievement_key_or_None) — 20 vector SVG avatars (5x4)
+    ("",               "Initial",               "Default", None),
+    ("av_owl",         "MAMS Goat",             "Place 10+ market trades", "trades_10"),
+    ("av_bull",        "Wall St Bull",          "Win 5+ resolved markets", "wins_5"),
+    ("av_bolt",        "Lightning",             "Have 5+ limit orders fill", "limit_5"),
+    ("av_2k",          "Stack",                 "Reach Ⓜ2,500 net worth", "nw_2k"),
+    ("av_5k",          "Flame",                 "Reach Ⓜ5,000 net worth", "nw_5k"),
+    ("av_10k",         "Whale",                 "Reach Ⓜ10,000 net worth", "nw_10k"),
     ("av_25k",         "Supreme STEM Overlord", "Reach Ⓜ25,000 net worth", "nw_25k"),
-    ("av_50k",         "Predictor",   "Reach Ⓜ50,000 net worth", "nw_50k"),
-    ("av_100k",        "D-Term Ready","Reach Ⓜ100,000 net worth", "nw_100k"),
-    ("av_250k",        "One in a Krillion", "Reach Ⓜ250,000 net worth", "nw_250k"),
-    ("av_lotto_tix",   "Ticket Roll", "Buy 25+ lottery tickets total", "lotto_tix_25"),
-    ("av_casino_play", "Sleep Deprived", "Play 75+ casino games", "casino_75"),
-    ("av_proposer_5",  "Parthenon",   "Have 5+ proposed markets approved", "proposer_5"),
-    ("av_comment",     "Clauder",     "Post 25+ market comments", "comments_25"),
-    ("av_lender",      "Bank Vault",  "Lend Ⓜ2,500+ in repaid loans", "lent_2500"),
+    ("av_50k",         "Predictor",             "Reach Ⓜ50,000 net worth", "nw_50k"),
+    ("av_100k",        "D-Term Ready",          "Reach Ⓜ100,000 net worth", "nw_100k"),
+    ("av_250k",        "One in a Krillion",     "Reach Ⓜ250,000 net worth", "nw_250k"),
+    ("av_millionaire", "Millionaire",           "Reach a Ⓜ1,000,000 net worth", "nw_1m"),
+    ("av_lotto_tix",   "Ticket Roll",           "Buy 25+ lottery tickets total", "lotto_tix_25"),
+    ("av_casino_play", "Sleep Deprived",        "Play 75+ casino games", "casino_75"),
+    ("av_proposer_5",  "Parthenon",             "Have 5+ proposed markets approved", "proposer_5"),
+    ("av_comment",     "Clauder",               "Post 25+ market comments", "comments_25"),
+    ("av_lender",      "Bank Vault",            "Lend Ⓜ2,500+ in repaid loans", "lent_2500"),
+    ("av_bracket",     "Bracket King",          "Finish 1st place in a bracket", "bracket_1st"),
+    ("weekly_loser",   "Biggest Loser",         "Weekly Award: Biggest weekly loser on the leaderboard", "weekly_loser"),
+    ("weekly_degen",   "High Roller",           "Weekly Award: Biggest weekly degen (most casino + lotto spend)", "weekly_degen"),
 ]
 
 PROFILE_NAME_COLORS = [
-    # (key, label, css_class, requirement, achievement_key_or_None)
+    # (key, label, css_class, requirement, achievement_key_or_None) — 12 colors (3x4)
     ("",             "Default",      "",             "Default", None),
     ("nc_sky",       "Ice Blue",     "nc-sky",       "Trade in 5+ different markets", "mkts_5"),
     ("nc_emerald",   "Emerald",      "nc-emerald",   "Win Ⓜ2,500+ total in market payouts", "payouts_2500"),
     ("nc_crimson",   "Crimson",      "nc-crimson",   "Wager Ⓜ5,000+ total in the casino", "wager_5k"),
     ("nc_violet",    "Royal Violet", "nc-violet",    "Place 10+ bets in Moving-Line markets", "ml_10"),
     ("nc_gold",      "Solid Gold",   "nc-gold",      "Hold a 750+ credit score", "credit_750"),
+    ("nc_meltdown",  "Meltdown",     "nc-meltdown",  "Lose Ⓜ10,000+ in resolved markets, or drop under Ⓜ25 after holding Ⓜ10,000+", "meltdown"),
+    ("nc_matrix",    "Matrix",       "nc-matrix",    "Score 5+ correct picks across brackets", "bracket_picks_5"),
+    ("nc_sunset",    "Vaporwave",    "nc-sunset",    "Win 3+ markets bought under 20% odds and place 25+ Against bets", "vaporwave"),
+    ("nc_holo",      "Holographic",  "nc-holo",      "Finish 1st in 2+ brackets, or win Ⓜ25,000+ in resolved markets", "holographic"),
     ("nc_rainbow",   "Prismatic",    "nc-rainbow",   "Unlock 10+ achievements total", "ach_10"),
     ("nc_invisible", "Invisible",    "nc-invisible", "Reach Ⓜ500,000 net worth or unlock 18+ achievements", "invisible_tier"),
 ]
@@ -4514,10 +4554,11 @@ _SECRET_AVATARS = [
     ("secret_plinko_edge", "Edge Walker",   "Secret: Hit an outer edge (30×) on High-risk Plinko", "secret_plinko_edge"),
     ("secret_tower_top",   "Tower Climber", "Secret: Reach row 8 (the top) in Tower", "secret_tower_top"),
 ]
+_SECRET_NAME_COLORS = []
 
 _TITLE_BY_KEY = {k: (lbl, col, req, ach) for k, lbl, col, req, ach in (PROFILE_TITLES + _SECRET_TITLES)}
 _AVATAR_BY_KEY = {k: (lbl, req, ach) for k, lbl, req, ach in (PROFILE_AVATARS + _SECRET_AVATARS)}
-_NAME_COLOR_BY_KEY = {k: (lbl, cls, req, ach) for k, lbl, cls, req, ach in PROFILE_NAME_COLORS}
+_NAME_COLOR_BY_KEY = {k: (lbl, cls, req, ach) for k, lbl, cls, req, ach in (PROFILE_NAME_COLORS + _SECRET_NAME_COLORS)}
 
 
 def title_info(key):
@@ -4535,9 +4576,10 @@ def name_color_class(key):
     return item[1] if item else ""
 
 
-def unlocked_achievements(db, user_id):
-    """Compute the set of achievement keys unlocked by `user_id` using fast indexed queries."""
+def unlocked_achievements_with_progress(db, user_id):
+    """Compute (unlocked_set, progress_dict) for `user_id` using fast indexed queries."""
     got = set()
+    prog = {}
     worth = net_worths(db).get(user_id, 0.0)
     u_bal = float(db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"])
     act_row = db.execute(
@@ -4548,7 +4590,9 @@ def unlocked_achievements(db, user_id):
     ).fetchone()
     peak = max(worth, u_bal, float(act_row["hi"] or 0.0))
     for thresh, key in ((2500, "nw_2k"), (5000, "nw_5k"), (10000, "nw_10k"),
-                        (25000, "nw_25k"), (50000, "nw_50k"), (100000, "nw_100k"), (250000, "nw_250k")):
+                        (25000, "nw_25k"), (50000, "nw_50k"), (100000, "nw_100k"),
+                        (250000, "nw_250k"), (1000000, "nw_1m")):
+        prog[key] = f"Peak: Ⓜ{peak:,.0f} / Ⓜ{thresh:,.0f}"
         if peak >= thresh - EPS:
             got.add(key)
     if u_bal < 25.0 - EPS or (act_row["lo"] is not None and float(act_row["lo"]) < 25.0 - EPS):
@@ -4671,10 +4715,45 @@ def unlocked_achievements(db, user_id):
         "SELECT COUNT(*) AS n, COALESCE(SUM(principal), 0) AS total FROM loans WHERE lender_id = ? AND status = 'repaid'",
         (user_id,),
     ).fetchone()
-    if lender_row["n"] >= 3:
-        got.add("banker")
     if lender_row["total"] >= 2500.0 - EPS:
         got.add("lent_2500")
+
+    # Bracket achievements (Best Bracket 1st place, 2+ 1st places for Holographic, & 5+ correct picks for Matrix)
+    bracket_wins = db.execute("SELECT COUNT(*) FROM bracket_entries WHERE user_id = ? AND place = 1", (user_id,)).fetchone()[0]
+    if bracket_wins >= 1:
+        got.add("bracket_1st")
+    if (db.execute("SELECT COALESCE(SUM(correct), 0) FROM bracket_entries WHERE user_id = ?", (user_id,)).fetchone()[0] or 0) >= 5:
+        got.add("bracket_picks_5")
+
+    # Meltdown: lose Ⓜ10,000+ across resolved markets, OR drop below Ⓜ25 after peaking at Ⓜ10,000+
+    mkt_loss = db.execute(
+        "SELECT COALESCE(SUM(p.cost), 0) FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
+        "JOIN markets m ON m.id = o.market_id WHERE p.user_id = ? AND m.status = 'resolved' "
+        "AND ((p.side = 'for' AND o.id != m.resolved_outcome_id) OR (p.side = 'against' AND o.id = m.resolved_outcome_id))",
+        (user_id,),
+    ).fetchone()[0] or 0.0
+    ml_loss = db.execute(
+        "SELECT COALESCE(SUM(stake), 0) FROM line_bets WHERE user_id = ? AND status = 'lost'",
+        (user_id,),
+    ).fetchone()[0] or 0.0
+    if (mkt_loss + ml_loss >= 10000.0 - EPS) or (peak >= 10000.0 - EPS and "broke" in got):
+        got.add("meltdown")
+
+    # Vaporwave: win 3+ resolved markets bought under 20% odds AND place 25+ Against bets
+    underdogs_20 = db.execute(
+        "SELECT COUNT(DISTINCT m.id) FROM positions p JOIN outcomes o ON o.id = p.outcome_id "
+        "JOIN markets m ON m.id = o.market_id "
+        "WHERE p.user_id = ? AND m.status = 'resolved' AND p.shares > 1e-6 AND (p.cost / p.shares) < 0.20 "
+        "AND ((COALESCE(p.side, 'for') = 'for' AND p.outcome_id = m.resolved_outcome_id) "
+        "  OR (p.side = 'against' AND p.outcome_id != m.resolved_outcome_id))",
+        (user_id,),
+    ).fetchone()[0]
+    if underdogs_20 >= 3 and tr["n_against"] >= 25:
+        got.add("vaporwave")
+
+    # Holographic: finish 1st in 2+ brackets OR win Ⓜ25,000+ in resolved markets
+    if bracket_wins >= 2 or float(act_row["total_payouts"] or 0.0) >= 25000.0 - EPS:
+        got.add("holographic")
 
     borrowed = db.execute(
         "SELECT COALESCE(SUM(principal), 0) FROM loans WHERE borrower_id = ? AND status IN ('active', 'repaid')",
@@ -4690,6 +4769,10 @@ def unlocked_achievements(db, user_id):
     if cred and cred["score"] is not None and cred["score"] >= 750:
         got.add("credit_750")
 
+    # Persisted + live weekly leaderboard awards (Weekly MVP title, Meltdown color, High Roller PFP)
+    for row in db.execute("SELECT award_key FROM user_weekly_awards WHERE user_id = ?", (user_id,)):
+        got.add(row["award_key"])
+
     # Meta achievements (evaluated after all base achievements)
     base_count = len(got)
     if base_count >= 10:
@@ -4697,28 +4780,86 @@ def unlocked_achievements(db, user_id):
     if peak >= 500000.0 - EPS or base_count >= 18:
         got.add("invisible_tier")
 
-    return got
+    # Populate hover stat progress for every achievement
+    lo_bal = min(u_bal, float(act_row["lo"])) if act_row["lo"] is not None else u_bal
+    total_pay = float(act_row["total_payouts"] or 0.0)
+    ml_cnt = db.execute("SELECT COUNT(*) FROM line_bets WHERE user_id = ?", (user_id,)).fetchone()[0]
+    comm_cnt = db.execute("SELECT COUNT(*) FROM comments WHERE user_id = ?", (user_id,)).fetchone()[0]
+    cred_s = int(cred["score"]) if (cred and cred["score"] is not None) else 0
+    b_picks = int(db.execute("SELECT COALESCE(SUM(correct), 0) FROM bracket_entries WHERE user_id = ?", (user_id,)).fetchone()[0] or 0)
+    prog.update({
+        "broke": f"Lowest balance: Ⓜ{lo_bal:,.2f} (need < Ⓜ25)",
+        "payouts_2500": f"Market payouts: Ⓜ{total_pay:,.0f} / Ⓜ2,500",
+        "lotto_tix_25": f"Tickets bought: {lotto['n_tix']} / 25",
+        "lotto_win": f"Lottery wins: {lotto['n_wins']} / 3",
+        "lotto_jackpot": "Jackpot won!" if lotto["hit_j"] else "0 / 1 jackpot",
+        "casino_75": f"Casino games: {cas['n_games']} / 75",
+        "wager_5k": f"Casino wagered: Ⓜ{cas['total_wager']:,.0f} / Ⓜ5,000",
+        "casino_1k": f"Best payout: Ⓜ{cas['max_pay']:,.0f} / Ⓜ1,500",
+        "casino_25x": f"Best multiplier: {cas['max_mult']:.1f}× / 25×",
+        "donor": f"Net casino loss: Ⓜ{max(0.0, cas['net_loss']):,.0f} / Ⓜ2,500",
+        "degenerate": f"{cas['n_games']}/100 games · Ⓜ{max(0.0, cas['net_loss']):,.0f}/Ⓜ1,000 net loss",
+        "underdog": "Unlocked!" if "underdog" in got else "0 / 1 win under 10% odds",
+        "wins_5": f"Markets won: {won_mkts} / 5",
+        "quant": f"Markets lost: {lost_mkts} / 5",
+        "proposer_2": f"Approved proposals: {props} / 2",
+        "proposer_5": f"Approved proposals: {props} / 5",
+        "trades_10": f"Market trades: {tr['n_all']} / 10",
+        "trades_50": f"Market trades: {tr['n_all']} / 50",
+        "mkts_5": f"Unique markets traded: {tr['n_mkts']} / 5",
+        "paper_hands": f"Early sells: {tr['n_sell']} / 15",
+        "contrarian": f"Against bets: {tr['n_against']} / 15",
+        "limit_5": f"Limit fills: {tr['n_limit']} / 5",
+        "ml_10": f"Moving-Line bets: {ml_cnt} / 10",
+        "lent_2500": f"Repaid loans lent: Ⓜ{lender_row['total']:,.0f} / Ⓜ2,500",
+        "debtor": f"Total borrowed: Ⓜ{borrowed:,.0f} / Ⓜ3,000",
+        "comments_25": f"Comments posted: {comm_cnt} / 25",
+        "credit_750": f"Credit score: {cred_s} / 750",
+        "bracket_1st": f"1st-place brackets: {bracket_wins} / 1",
+        "bracket_picks_5": f"Correct bracket picks: {b_picks} / 5",
+        "meltdown": f"Market losses: Ⓜ{mkt_loss + ml_loss:,.0f} / Ⓜ10,000 (peak Ⓜ{peak:,.0f})",
+        "vaporwave": f"{underdogs_20}/3 under-20% wins · {tr['n_against']}/25 Against bets",
+        "holographic": f"{bracket_wins}/2 1st-place brackets · Ⓜ{total_pay:,.0f}/Ⓜ25,000 payouts",
+        "streak_hunter": "Unlocked!" if "streak_hunter" in got else "Need 6+ Hi-Lo streak or 7+ Mines",
+        "weekly_winner": "Earned!" if "weekly_winner" in got else "Finish #1 weekly winner",
+        "weekly_loser": "Earned!" if "weekly_loser" in got else "Finish #1 weekly loser",
+        "weekly_degen": "Earned!" if "weekly_degen" in got else "Finish #1 weekly degen",
+        "ach_10": f"Achievements: {base_count} / 10",
+        "invisible_tier": f"Peak Ⓜ{peak:,.0f}/Ⓜ500k or {base_count}/18 achievements",
+    })
+    return got, prog
+
+
+def unlocked_achievements(db, user_id):
+    return unlocked_achievements_with_progress(db, user_id)[0]
 
 
 def profile_customization_context(db, u):
-    got = unlocked_achievements(db, u["id"])
+    got, prog = unlocked_achievements_with_progress(db, u["id"])
     cur_title = u["profile_title"] if "profile_title" in u.keys() else ""
     cur_avatar = u["profile_avatar"] if "profile_avatar" in u.keys() else ""
     cur_nc = u["profile_name_color"] if "profile_name_color" in u.keys() else ""
     titles = [{"key": k, "label": lbl, "color": col, "req": req, "unlocked": ach in got,
-               "selected": k == cur_title, "secret": False} for k, lbl, col, req, ach in PROFILE_TITLES]
+               "selected": k == cur_title, "secret": False, "progress": prog.get(ach, "")}
+              for k, lbl, col, req, ach in PROFILE_TITLES]
     for k, lbl, col, req, ach in _SECRET_TITLES:
         if ach in got:
             titles.append({"key": k, "label": lbl, "color": col, "req": req, "unlocked": True,
-                           "selected": k == cur_title, "secret": True})
+                           "selected": k == cur_title, "secret": True, "progress": "Secret unlocked!"})
     avatars = [{"key": k, "label": lbl, "req": req, "unlocked": (ach is None or ach in got),
-                "selected": k == cur_avatar, "secret": False} for k, lbl, req, ach in PROFILE_AVATARS]
+                "selected": k == cur_avatar, "secret": False, "progress": prog.get(ach, "") if ach else ""}
+               for k, lbl, req, ach in PROFILE_AVATARS]
     for k, lbl, req, ach in _SECRET_AVATARS:
         if ach in got:
             avatars.append({"key": k, "label": lbl, "req": req, "unlocked": True,
-                            "selected": k == cur_avatar, "secret": True})
+                            "selected": k == cur_avatar, "secret": True, "progress": "Secret unlocked!"})
     name_colors = [{"key": k, "label": lbl, "cls": cls, "req": req, "unlocked": (ach is None or ach in got),
-                    "selected": k == cur_nc} for k, lbl, cls, req, ach in PROFILE_NAME_COLORS]
+                    "selected": k == cur_nc, "secret": False, "progress": prog.get(ach, "") if ach else ""}
+                   for k, lbl, cls, req, ach in PROFILE_NAME_COLORS]
+    for k, lbl, cls, req, ach in _SECRET_NAME_COLORS:
+        if ach in got:
+            name_colors.append({"key": k, "label": lbl, "cls": cls, "req": req, "unlocked": True,
+                                "selected": k == cur_nc, "secret": True, "progress": "Secret unlocked!"})
     t_lbl, t_col, _ = title_info(cur_title)
     return {"titles": titles, "avatars": avatars, "name_colors": name_colors, "unlocked_count": len(got),
             "cur_title": cur_title, "cur_title_label": t_lbl, "cur_title_color": t_col,
@@ -5369,7 +5510,9 @@ def how_it_works():
                            late_top=top, late_example=cents(LATE_FEE_RATE * 100 * 0.25 * top),
                            late_first_limit=late_fee_table()[-1][0].replace("Less than ", ""),
                            snipe_example=cents(LATE_SNIPE_RATE * 100 * 0.95 * 0.95 * top),
-                           snipe_old=cents(LATE_FEE_RATE * 100 * 0.95 * 0.05 * top))
+                           snipe_old=cents(LATE_FEE_RATE * 100 * 0.95 * 0.05 * top),
+                           INCOME_TAX_BRACKETS=INCOME_TAX_BRACKETS, INCOME_TAX_REBATE_SHARE=INCOME_TAX_REBATE_SHARE,
+                           tax_example=income_tax_due(20000))
 
 
 @app.post("/market/<int:mid>/trade")
@@ -5797,7 +5940,7 @@ ACTIVITY_FILTERS = {
     "": None,
     "trades": ("buy", "sell"),
     "results": ("payout", "loss", "refund"),
-    "fees": ("fee", "earning"),
+    "fees": ("fee", "earning", "tax"),
     "other": ("signup", "bonus", "admin", "loan", "lottery", "casino", "bracket"),
 }
 
@@ -5874,6 +6017,96 @@ def balance_history():
                            viewing_other=target["id"] != g.user["id"])
 
 
+def compute_weekly_stats(db, worth_map=None, users_rows=None):
+    """Last-7-days leaderboard highlights: biggest weekly winner, biggest weekly loser, and biggest degen
+    (most total money wagered in the casino + spent on lottery tickets). Persists each earned weekly award
+    in `user_weekly_awards` so winners unlock their exclusive title / name color / PFP."""
+    cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    if worth_map is None:
+        worth_map = net_worths(db)
+    if users_rows is None:
+        users_rows = db.execute(
+            "SELECT u.id, u.username, u.balance, u.created_at, u.email_verified, u.profile_title, "
+            "u.profile_avatar, u.profile_name_color FROM users u WHERE u.held = 0"
+        ).fetchall()
+    else:
+        # Ensure created_at is available
+        created_map = {r["id"]: r["created_at"] for r in db.execute("SELECT id, created_at FROM users WHERE held = 0")}
+        users_rows = [{**dict(u), "created_at": created_map.get(u["id"], "")} for u in users_rows]
+
+    # Latest cash balance before cutoff per user
+    pre_bal = {}
+    for r in db.execute("SELECT user_id, balance_after FROM activity WHERE created_at <= ? ORDER BY id ASC", (cutoff,)):
+        if r["balance_after"] is not None:
+            pre_bal[r["user_id"]] = float(r["balance_after"])
+    # Cost of open positions/line bets opened before cutoff (so holding an old bet doesn't look like a 7-day gain)
+    pre_open_cost = {}
+    for r in db.execute(
+        "SELECT user_id, COALESCE(SUM(stake), 0) AS s FROM line_bets "
+        "WHERE status = 'open' AND created_at <= ? GROUP BY user_id", (cutoff,)
+    ):
+        pre_open_cost[r["user_id"]] = pre_open_cost.get(r["user_id"], 0.0) + float(r["s"])
+    for r in db.execute(
+        "SELECT p.user_id, COALESCE(SUM(p.cost), 0) AS s FROM positions p "
+        "JOIN outcomes o ON o.id = p.outcome_id JOIN markets m ON m.id = o.market_id "
+        "WHERE m.status = 'open' AND p.shares > 1e-9 AND m.created_at <= ? GROUP BY p.user_id", (cutoff,)
+    ):
+        pre_open_cost[r["user_id"]] = pre_open_cost.get(r["user_id"], 0.0) + float(r["s"])
+
+    # 7-day net cash flow (used as fallback baseline for older accounts with no pre-cutoff activity)
+    flow_7d = {r["user_id"]: float(r["s"]) for r in db.execute(
+        "SELECT user_id, COALESCE(SUM(amount), 0) AS s FROM activity WHERE created_at >= ? GROUP BY user_id", (cutoff,)
+    )}
+    # 7-day degen spend: total casino bets + lottery ticket purchases
+    degen = {}
+    for r in db.execute("SELECT user_id, COALESCE(SUM(bet), 0) AS s FROM casino_games WHERE created_at >= ? GROUP BY user_id", (cutoff,)):
+        degen[r["user_id"]] = degen.get(r["user_id"], 0.0) + float(r["s"])
+    for r in db.execute("SELECT user_id, COALESCE(SUM(price), 0) AS s FROM lottery_tickets WHERE created_at >= ? GROUP BY user_id", (cutoff,)):
+        degen[r["user_id"]] = degen.get(r["user_id"], 0.0) + float(r["s"])
+
+    def _card(u, val):
+        t_lbl, t_col, t_req = title_info(u["profile_title"])
+        return {
+            "user_id": u["id"], "username": u["username"], "value": round(val, 2),
+            "avatar_key": u["profile_avatar"] or "", "name_color": name_color_class(u["profile_name_color"]),
+            "title": t_lbl, "title_color": t_col, "title_req": t_req,
+        }
+
+    winner = loser = top_degen = None
+    for u in users_rows:
+        uid = u["id"]
+        cur_w = float(worth_map.get(uid, u["balance"]))
+        if uid in pre_bal:
+            base_w = pre_bal[uid] + pre_open_cost.get(uid, 0.0)
+        elif (u["created_at"] or "") >= cutoff:
+            base_w = STARTING_BALANCE
+        else:
+            base_w = float(u["balance"]) - flow_7d.get(uid, 0.0) + pre_open_cost.get(uid, 0.0)
+        delta = round(cur_w - base_w, 2)
+        if delta > 0.01 and (winner is None or delta > winner["value"]):
+            winner = _card(u, delta)
+        if delta < -0.01 and (loser is None or delta < loser["value"]):
+            loser = _card(u, delta)
+        dg = round(degen.get(uid, 0.0), 2)
+        if dg > 0.01 and (top_degen is None or dg > top_degen["value"]):
+            top_degen = _card(u, dg)
+
+    # Persist earned weekly awards so recipients unlock their exclusive cosmetics permanently
+    now_s = now_str()
+    awarded = False
+    for key, rec in (("weekly_winner", winner), ("weekly_loser", loser), ("weekly_degen", top_degen)):
+        if rec is not None:
+            cur = db.execute(
+                "INSERT OR IGNORE INTO user_weekly_awards (user_id, award_key, awarded_at) VALUES (?, ?, ?)",
+                (rec["user_id"], key, now_s),
+            )
+            if cur.rowcount:
+                awarded = True
+    if awarded:
+        db.commit()
+    return {"winner": winner, "loser": loser, "degen": top_degen}
+
+
 @app.route("/leaderboard")
 @throttled
 def leaderboard():
@@ -5898,7 +6131,11 @@ def leaderboard():
                                                 "is_me": g.user is not None and g.user["id"] == u["id"]}
                      for u in users if u["email_verified"] or counts.get(u["id"], 0)}
     board = sorted(board_by_name.values(), key=lambda x: -x["worth"])
-    return render_template("leaderboard.html", board=board, LOAN_GRACE_DAYS=LOAN_GRACE_DAYS)
+    for i, row in enumerate(board, start=1):
+        row["rank"] = i
+    weekly = compute_weekly_stats(db, worth_map=worth, users_rows=users)
+    return render_template("leaderboard.html", board=board,
+                           weekly=weekly, LOAN_GRACE_DAYS=LOAN_GRACE_DAYS)
 
 
 # ---------------------------------------------------------------- weekly lottery
@@ -5927,7 +6164,8 @@ def score_lottery_ticket(code, winning_code):
 
 
 def buy_lottery_tickets(db, user_id, count):
-    """Purchase `count` globally unique random 3-digit lottery tickets (Ⓜ100 each) for the current weekly draw.
+    """Purchase `count` globally unique random 3-digit lottery tickets (priced by lottery_price_schedule) for the
+    current weekly draw.
     Returns list of assigned 3-char codes. Raises TradeError on invalid/disallowed purchase."""
     if not isinstance(count, int) or count < 1:
         raise TradeError("Choose at least 1 ticket.")
@@ -5964,7 +6202,8 @@ def buy_lottery_tickets(db, user_id, count):
         if count > len(available):
             raise TradeError(f"Only {len(available)} ticket{'s' if len(available) != 1 else ''} left for this week's draw.")
 
-        total_cost = cents(count * LOTTERY_TICKET_PRICE)
+        prices = lottery_price_schedule(draw["pot"], mine, count)
+        total_cost = cents(sum(prices))
         cash = db.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()["balance"]
         if cash + EPS < total_cost:
             raise TradeError(f"You need Ⓜ{total_cost:,.2f} for {count} ticket{'s' if count != 1 else ''}, but have Ⓜ{cash:,.2f}.")
@@ -5981,11 +6220,11 @@ def buy_lottery_tickets(db, user_id, count):
         codes = secrets.SystemRandom().sample(available, count)
         now = now_str()
         db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (total_cost, user_id))
-        for code in codes:
+        for code, price in zip(codes, prices):
             db.execute(
                 "INSERT INTO lottery_tickets (draw_id, user_id, code, price, status, created_at) "
                 "VALUES (?, ?, ?, ?, 'open', ?)",
-                (draw["id"], user_id, code, LOTTERY_TICKET_PRICE, now),
+                (draw["id"], user_id, code, price, now),
             )
         add_to_lottery_pot(db, total_cost, "ticket")
         shown = ", ".join(format_lottery_code(c) for c in codes[:5]) + (f" (+{count - 5} more)" if count > 5 else "")
@@ -5996,6 +6235,134 @@ def buy_lottery_tickets(db, user_id, count):
     except Exception:
         db.execute("ROLLBACK")
         raise
+
+
+# ---------------------------------------------------------------- income tax
+# Every Friday, just before the lottery draw, each player pays tax on what they gained that week: how far their net
+# worth rose above the level they were last taxed at (users.tax_mark). Because it's a high-water mark, a week of losses
+# isn't taxed and has to be won back before anything is; and it counts open bets at what they'd sell for, so holding
+# instead of cashing out doesn't dodge it. Rates are marginal like a real income tax: each rate applies only to the
+# part of the week's gain inside its bracket. Admin balance changes and tax rebates move the mark with them, so they
+# aren't taxed. Of what's collected, INCOME_TAX_REBATE_SHARE is split equally among the poorest active players and the
+# rest goes into the lottery pot being drawn. No money is created or destroyed.
+INCOME_TAX_BRACKETS = (  # (top of the bracket, rate); None = no top
+    (1_000.0, 0.00),
+    (10_000.0, 0.10),
+    (100_000.0, 0.20),
+    (1_000_000.0, 0.30),
+    (None, 0.40),
+)
+INCOME_TAX_REBATE_SHARE = 0.20   # to the bottom of the leaderboard
+INCOME_TAX_BOTTOM_SHARE = 0.25   # the poorest quarter of active players gets the rebate
+INCOME_TAX_ACTIVE_DAYS = 14      # "active": anything on their activity log in the last two weeks
+
+
+def income_tax_due(income):
+    """Tax on a week's gain of `income`, bracket by bracket."""
+    income, tax, low = max(0.0, float(income)), 0.0, 0.0
+    for top, rate in INCOME_TAX_BRACKETS:
+        if top is None or income <= top:
+            return floor_cents(tax + (income - low) * rate)
+        tax += (top - low) * rate
+        low = top
+    return floor_cents(tax)
+
+
+def income_tax_rate(income):
+    """The marginal rate on the next Ⓜ of a week's gain of `income`."""
+    for top, rate in INCOME_TAX_BRACKETS:
+        if top is None or income < top:
+            return rate
+    return INCOME_TAX_BRACKETS[-1][1]
+
+
+def set_missing_tax_marks(db):
+    """Start the clock for players we haven't seen yet (new accounts, or everyone on the first run): they're taxed only
+    on what they gain from now on. Cheap when there's nobody new."""
+    if db.execute("SELECT 1 FROM users WHERE tax_mark IS NULL LIMIT 1").fetchone() is None:
+        return
+    worth = net_worths(db)
+    for r in db.execute("SELECT id FROM users WHERE tax_mark IS NULL").fetchall():
+        db.execute("UPDATE users SET tax_mark = ? WHERE id = ? AND tax_mark IS NULL",
+                   (cents(worth.get(r["id"], 0.0)), r["id"]))
+    db.commit()
+
+
+def shift_tax_mark(db, user_id, amount):
+    """Money that isn't income (an admin's adjustment, a tax rebate) moves the taxed level with it."""
+    db.execute("UPDATE users SET tax_mark = ROUND(tax_mark + ?, 2) WHERE id = ? AND tax_mark IS NOT NULL",
+               (cents(amount), user_id))
+
+
+def taxable_gain(db, user_id, worth=None):
+    """(gain so far this week, tax that would be due on it) for one player."""
+    row = db.execute("SELECT tax_mark FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row is None or row["tax_mark"] is None:
+        return 0.0, 0.0
+    w = net_worths(db).get(user_id, 0.0) if worth is None else worth
+    gain = max(0.0, cents(w - row["tax_mark"]))
+    return gain, income_tax_due(gain)
+
+
+def collect_income_tax(db, draw_id):
+    """Collect this week's income tax, once per lottery draw. Call outside a transaction, before the draw."""
+    key = f"income_tax_draw_{draw_id}"
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM site_settings WHERE key = ?", (key,)).fetchone() is not None:
+            db.execute("ROLLBACK")
+            return None
+        worth = _compute_net_worths(db)
+        users = db.execute("SELECT id, balance, tax_mark, held, email_verified FROM users").fetchall()
+        collected, payers = 0.0, set()
+        for u in users:
+            w = cents(worth.get(u["id"], u["balance"]))
+            if u["tax_mark"] is None:
+                db.execute("UPDATE users SET tax_mark = ? WHERE id = ?", (w, u["id"]))
+                continue
+            gain = cents(w - u["tax_mark"])
+            tax = income_tax_due(gain) if gain > 0 and not u["held"] else 0.0
+            if tax < 0.01:
+                continue
+            paid = min(tax, floor_cents(max(0.0, u["balance"])))  # can't take what's tied up in open bets
+            if paid < 0.01:
+                continue
+            # Only the part of the gain whose tax was actually paid counts as taxed; the rest is taxed next week.
+            settled = gain * paid / tax
+            db.execute("UPDATE users SET balance = ROUND(balance - ?, 2), tax_mark = ROUND(tax_mark + ?, 2) "
+                       "WHERE id = ?", (paid, cents(settled - paid), u["id"]))
+            log_activity(db, u["id"], "tax", -paid, None,
+                         f"Weekly income tax on a Ⓜ{gain:,.2f} gain (top rate {income_tax_rate(gain):.0%})"
+                         + ("" if paid >= tax else f"; Ⓜ{tax - paid:,.2f} more is due once you have the cash"))
+            collected = cents(collected + paid)
+            payers.add(u["id"])
+        rebates = 0.0
+        if collected:
+            since = (datetime.now() - timedelta(days=INCOME_TAX_ACTIVE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+            active = {r[0] for r in db.execute("SELECT DISTINCT user_id FROM activity WHERE created_at >= ?", (since,))}
+            pool = sorted((u for u in users if u["id"] in active and u["id"] not in payers
+                           and not u["held"] and u["email_verified"]),
+                          key=lambda u: (worth.get(u["id"], 0.0), u["id"]))
+            bottom = pool[:max(1, math.ceil(len(pool) * INCOME_TAX_BOTTOM_SHARE))] if pool else []
+            if bottom:
+                each = floor_cents(collected * INCOME_TAX_REBATE_SHARE / len(bottom))
+                if each >= 0.01:
+                    for u in bottom:
+                        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (each, u["id"]))
+                        shift_tax_mark(db, u["id"], each)
+                        log_activity(db, u["id"], "tax", each, None,
+                                     "Income tax rebate: your share of this week's tax, paid to the bottom of the leaderboard")
+                    rebates = cents(each * len(bottom))
+            add_to_lottery_pot(db, cents(collected - rebates), "tax")
+        db.execute("INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?)",
+                   (key, json.dumps({"collected": collected, "rebates": rebates, "payers": len(payers)}), now_str()))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    with _net_worth_lock:
+        _net_worth_cache.clear()
+    return {"collected": collected, "rebates": rebates, "payers": len(payers)}
 
 
 def settle_due_lottery(db, force_draw_id=None, winning_code=None):
@@ -6010,6 +6377,8 @@ def settle_due_lottery(db, force_draw_id=None, winning_code=None):
         target_id = due["id"]
     else:
         target_id = force_draw_id
+    # tax first, so this week's tax goes into the pot being drawn
+    collect_income_tax(db, target_id)
 
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -6125,8 +6494,8 @@ def adjust_lottery_pot(db, amount, reason=""):
 
 
 def sell_lottery_ticket(db, user_id, ticket_id):
-    """Player sells back one of their open lottery tickets for Ⓜ50 (LOTTERY_TICKET_BOOK_VALUE),
-    freeing its 3-digit code back into the weekly pool and removing Ⓜ50 from the active pot."""
+    """Player sells back one of their open lottery tickets for half what it cost (lottery_sellback), freeing its
+    3-digit code back into the weekly pool and taking that out of the active pot."""
     db.execute("BEGIN IMMEDIATE")
     try:
         t = db.execute(
@@ -6138,7 +6507,7 @@ def sell_lottery_ticket(db, user_id, ticket_id):
         draw = db.execute("SELECT * FROM lottery_draws WHERE id = ? AND status = 'open'", (t["draw_id"],)).fetchone()
         if draw is None or draw["draws_at"] <= now_str():
             raise TradeError("This week's draw is already closed.")
-        payout = cents(LOTTERY_TICKET_BOOK_VALUE)
+        payout = lottery_sellback(t["price"])
         db.execute("UPDATE lottery_tickets SET status = 'cancelled' WHERE id = ?", (ticket_id,))
         db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (payout, user_id))
         log_activity(db, user_id, "lottery", payout, None,
@@ -6154,7 +6523,7 @@ def sell_lottery_ticket(db, user_id, ticket_id):
 
 
 def sell_lottery_tickets_bulk(db, user_id, ticket_ids=None):
-    """Sell multiple (or all, when ticket_ids is None) of a player's open lottery tickets for Ⓜ50 each."""
+    """Sell multiple (or all, when ticket_ids is None) of a player's open lottery tickets for half what each cost."""
     db.execute("BEGIN IMMEDIATE")
     try:
         draw = ensure_open_lottery_draw(db)
@@ -6177,7 +6546,7 @@ def sell_lottery_tickets_bulk(db, user_id, ticket_ids=None):
         if not rows:
             raise TradeError("No matching open lottery tickets found to sell.")
         count = len(rows)
-        total_payout = cents(count * LOTTERY_TICKET_BOOK_VALUE)
+        total_payout = cents(sum(lottery_sellback(r["price"]) for r in rows))
         marks = ",".join("?" * count)
         db.execute(f"UPDATE lottery_tickets SET status = 'cancelled' WHERE id IN ({marks})", [r["id"] for r in rows])
         db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (total_payout, user_id))
@@ -6195,7 +6564,7 @@ def sell_lottery_tickets_bulk(db, user_id, ticket_ids=None):
 
 
 def cancel_lottery_ticket(db, ticket_id):
-    """Admin: cancel an open lottery ticket, refunding Ⓜ100 to the player and removing Ⓜ100 from the pot."""
+    """Admin: cancel an open lottery ticket, refunding what it cost and taking that out of the pot."""
     db.execute("BEGIN IMMEDIATE")
     try:
         t = db.execute(
@@ -6275,10 +6644,20 @@ def lottery():
         ).fetchall()
 
     max_buy_now = 0
+    price_schedule = []
+    tax_gain = tax_due = 0.0
     if g.user:
         user_room = max(0, LOTTERY_MAX_PER_USER - len(my_tickets))
-        cash_room = int(my_own_cash // LOTTERY_TICKET_PRICE)
+        schedule = lottery_price_schedule(draw["pot"], len(my_tickets), min(remaining, user_room))
+        spent = cash_room = 0
+        for p in schedule:
+            if spent + p > my_own_cash + EPS:
+                break
+            spent += p
+            cash_room += 1
         max_buy_now = min(remaining, user_room, cash_room)
+        price_schedule = schedule[:max_buy_now]
+        tax_gain, tax_due = taxable_gain(db, g.user["id"])
 
     return render_template(
         "lottery.html",
@@ -6295,8 +6674,17 @@ def lottery():
         past_draws=past_draws,
         admin_tickets=admin_tickets,
         fmt_code=format_lottery_code,
-        LOTTERY_TICKET_PRICE=LOTTERY_TICKET_PRICE,
-        LOTTERY_TICKET_BOOK_VALUE=LOTTERY_TICKET_BOOK_VALUE,
+        next_price=lottery_ticket_price(draw["pot"], len(my_tickets)),
+        price_schedule=price_schedule,
+        sellback=lottery_sellback,
+        my_sellback_total=cents(sum(lottery_sellback(t["price"]) for t in my_tickets)),
+        LOTTERY_BASE_PRICE=LOTTERY_BASE_PRICE,
+        LOTTERY_POT_PRICE_RATE=LOTTERY_POT_PRICE_RATE,
+        LOTTERY_HOLD_PRICE_RATE=LOTTERY_HOLD_PRICE_RATE,
+        tax_gain=tax_gain,
+        tax_due=tax_due,
+        INCOME_TAX_BRACKETS=INCOME_TAX_BRACKETS,
+        INCOME_TAX_REBATE_SHARE=INCOME_TAX_REBATE_SHARE,
         LOTTERY_TIER_SHARES=LOTTERY_TIER_SHARES,
         LOTTERY_TIER_NAMES=LOTTERY_TIER_NAMES,
         LOTTERY_MAX_PER_USER=LOTTERY_MAX_PER_USER,
@@ -6318,7 +6706,10 @@ def lottery_buy():
     try:
         codes = buy_lottery_tickets(get_db(), g.user["id"], count)
         shown = ", ".join(format_lottery_code(c) for c in codes[:5]) + (f" (+{len(codes) - 5} more)" if len(codes) > 5 else "")
-        flash(f"Bought {len(codes)} lottery ticket{'s' if len(codes) != 1 else ''} for Ⓜ{len(codes) * LOTTERY_TICKET_PRICE:,.0f}: {shown}.", "success")
+        db = get_db()
+        paid = db.execute(f"SELECT COALESCE(SUM(price), 0) FROM lottery_tickets WHERE user_id = ? AND code IN "
+                          f"({','.join('?' * len(codes))}) AND status = 'open'", (g.user["id"], *codes)).fetchone()[0]
+        flash(f"Bought {len(codes)} lottery ticket{'s' if len(codes) != 1 else ''} for Ⓜ{paid:,.2f}: {shown}.", "success")
     except TradeError as e:
         flash(str(e), "error")
     return redirect(url_for("lottery"))
@@ -8038,6 +8429,191 @@ def end_loan_offer(db, loan_id, user_id, status):
         raise
 
 
+LOAN_MAX_OPEN_REQUESTS = 5
+
+
+def request_loan(db, borrower_id, principal, rate, days, note=""):
+    """Post a borrower-initiated loan request without locking any lender's cash. Returns request id."""
+    principal, rate = cents(principal), round(rate, 2)
+    if not (principal >= LOAN_MIN):
+        raise TradeError(f"Request at least Ⓜ{LOAN_MIN:.0f}.")
+    if not (0 <= rate <= LOAN_MAX_RATE):
+        raise TradeError(f"The interest rate must be between 0% and {LOAN_MAX_RATE:.0f}%.")
+    if not (1 <= days <= LOAN_MAX_DAYS):
+        raise TradeError(f"A loan can last from 1 to {LOAN_MAX_DAYS} days.")
+    if len(note) > 120:
+        raise TradeError("Keep the note under 120 characters.")
+    c = get_credit(db, borrower_id, max_age=0)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if has_overdue_loan(db, borrower_id):
+            raise TradeError("Pay back your overdue loan before requesting more.")
+        if db.execute("SELECT 1 FROM loans WHERE status = 'offered' AND lender_id = ? LIMIT 1",
+                      (borrower_id,)).fetchone():
+            raise TradeError("Withdraw your loan offers before requesting a loan.")
+        if db.execute("SELECT COUNT(*) FROM loans WHERE status = 'active' AND borrower_id = ?",
+                      (borrower_id,)).fetchone()[0] >= LOAN_MAX_ACTIVE:
+            raise TradeError(f"You can have at most {LOAN_MAX_ACTIVE} loans running at once. Pay one back first.")
+        if db.execute("SELECT COUNT(*) FROM loan_requests WHERE status = 'open' AND borrower_id = ?",
+                      (borrower_id,)).fetchone()[0] >= LOAN_MAX_OPEN_REQUESTS:
+            raise TradeError(f"You can have at most {LOAN_MAX_OPEN_REQUESTS} open loan requests at once.")
+        if c and c["frozen"]:
+            raise TradeError("Borrowing is paused on your account by an admin.")
+        owed = loan_owed_total(principal, rate)
+        limit, owe = credit_limit(db, borrower_id, credit_row=c)
+        if owe + owed > limit + EPS:
+            raise TradeError(f"You can owe at most Ⓜ{limit:,.2f} in total and you already owe Ⓜ{owe:,.2f}. "
+                             f"This request would make it Ⓜ{owe + owed:,.2f}.")
+        cur = db.execute(
+            "INSERT INTO loan_requests (borrower_id, principal, rate, days, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (borrower_id, principal, rate, days, note, now_str()),
+        )
+        db.execute("COMMIT")
+        return cur.lastrowid
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def fund_loan_request(db, req_id, lender_id):
+    """Lender funds an open borrower request, creating an active loan immediately. Returns (loan_id, owed)."""
+    req_peek = db.execute("SELECT borrower_id FROM loan_requests WHERE id = ?", (req_id,)).fetchone()
+    c = get_credit(db, req_peek["borrower_id"], max_age=0) if req_peek else None
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        req = db.execute("SELECT * FROM loan_requests WHERE id = ?", (req_id,)).fetchone()
+        if req is None or req["status"] != "open":
+            raise TradeError("That loan request isn't open any more.")
+        borrower_id = req["borrower_id"]
+        if lender_id == borrower_id:
+            raise TradeError("You can't fund your own loan request.")
+        if db.execute("SELECT 1 FROM loans WHERE status = 'active' AND borrower_id = ? LIMIT 1",
+                      (lender_id,)).fetchone():
+            raise TradeError("Pay off what you've borrowed before lending.")
+        cash = db.execute("SELECT balance FROM users WHERE id = ?", (lender_id,)).fetchone()["balance"]
+        principal = cents(req["principal"])
+        if principal > cash + EPS:
+            raise TradeError(f"You only have Ⓜ{cash:,.2f}.")
+        if has_overdue_loan(db, borrower_id):
+            raise TradeError("That borrower currently has an overdue loan and can't borrow right now.")
+        if db.execute("SELECT 1 FROM loans WHERE status = 'offered' AND lender_id = ? LIMIT 1",
+                      (borrower_id,)).fetchone():
+            raise TradeError("That borrower currently has open loan offers and can't borrow right now.")
+        if db.execute("SELECT COUNT(*) FROM loans WHERE status = 'active' AND borrower_id = ?",
+                      (borrower_id,)).fetchone()[0] >= LOAN_MAX_ACTIVE:
+            raise TradeError("That borrower already has the maximum number of active loans.")
+        if c and c["frozen"]:
+            raise TradeError("Borrowing is paused on that player's account.")
+        owed = loan_owed_total(principal, req["rate"])
+        limit, owe = credit_limit(db, borrower_id, credit_row=c)
+        if owe + owed > limit + EPS:
+            raise TradeError("That request now exceeds the borrower's credit limit.")
+        now_dt = datetime.now()
+        now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        due_s = (now_dt + timedelta(days=req["days"])).strftime("%Y-%m-%d %H:%M:%S")
+        cur = db.execute(
+            "INSERT INTO loans (lender_id, borrower_id, principal, rate, days, note, status, owed, "
+            "created_at, accepted_at, due_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
+            (lender_id, borrower_id, principal, req["rate"], req["days"], req["note"], owed, now_s, now_s, due_s),
+        )
+        loan_id = cur.lastrowid
+        db.execute("UPDATE loan_requests SET status = 'funded', loan_id = ?, closed_at = ? WHERE id = ?",
+                   (loan_id, now_s, req_id))
+        db.execute("UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?", (principal, lender_id))
+        db.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?", (principal, borrower_id))
+        lender_name = db.execute("SELECT username FROM users WHERE id = ?", (lender_id,)).fetchone()["username"]
+        borrower_name = db.execute("SELECT username FROM users WHERE id = ?", (borrower_id,)).fetchone()["username"]
+        log_activity(db, lender_id, "loan", -principal, None,
+                     f"Funded loan request from {borrower_name} at {req['rate']:g}% (Ⓜ{owed:,.2f} due in {req['days']} days)")
+        log_activity(db, borrower_id, "loan", principal, None,
+                     f"Loan request funded by {lender_name} at {req['rate']:g}%, Ⓜ{owed:,.2f} due in {req['days']} days")
+        db.execute("COMMIT")
+        return loan_id, owed
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+def save_auto_lend_rule(db, user_id, enabled, min_rate=15.0, min_score=650, max_per_loan=500.0, max_days=14, max_total=1500.0):
+    """Save or disable a lender's guarded Auto-Lend rule for incoming loan requests."""
+    if enabled:
+        min_rate = round(float(min_rate), 2)
+        max_per_loan = cents(max_per_loan)
+        max_total = cents(max_total)
+        min_score = int(min_score)
+        max_days = int(max_days)
+        if not (0 <= min_rate <= LOAN_MAX_RATE):
+            raise TradeError(f"Minimum interest rate must be between 0% and {LOAN_MAX_RATE:.0f}%.")
+        if not (credit.MIN_SCORE <= min_score <= credit.MAX_SCORE):
+            raise TradeError(f"Minimum credit score must be between {credit.MIN_SCORE} and {credit.MAX_SCORE}.")
+        if not (max_per_loan >= LOAN_MIN):
+            raise TradeError(f"Max per loan must be at least Ⓜ{LOAN_MIN:.0f}.")
+        if not (1 <= max_days <= LOAN_MAX_DAYS):
+            raise TradeError(f"Max days must be between 1 and {LOAN_MAX_DAYS}.")
+        if max_total < max_per_loan - EPS:
+            raise TradeError("Max total lent must be at least your max per loan.")
+    db.execute(
+        "INSERT INTO loan_auto_rules (user_id, enabled, min_rate, min_score, max_per_loan, max_days, max_total, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled, min_rate=excluded.min_rate, "
+        "min_score=excluded.min_score, max_per_loan=excluded.max_per_loan, max_days=excluded.max_days, "
+        "max_total=excluded.max_total, updated_at=excluded.updated_at",
+        (user_id, 1 if enabled else 0, min_rate, min_score, max_per_loan, max_days, max_total, now_str()),
+    )
+    db.commit()
+
+
+def try_auto_fund_loan_request(db, req_id):
+    """Attempt to auto-fund a newly posted loan request using enabled lender Auto-Lend rules (lowest min_rate first).
+    Returns (lender_username, loan_id, owed) if funded, else None."""
+    req = db.execute("SELECT * FROM loan_requests WHERE id = ? AND status = 'open'", (req_id,)).fetchone()
+    if req is None:
+        return None
+    borrower_id = req["borrower_id"]
+    c = get_credit(db, borrower_id, max_age=0)
+    b_score = c["score"] if c else None
+    rules = db.execute(
+        "SELECT r.*, u.username, u.balance FROM loan_auto_rules r JOIN users u ON u.id = r.user_id "
+        "WHERE r.enabled = 1 AND r.user_id != ? AND r.min_rate <= ? AND r.max_days >= ? AND r.max_per_loan >= ? "
+        "ORDER BY r.min_rate ASC, r.updated_at ASC",
+        (borrower_id, req["rate"], req["days"], req["principal"]),
+    ).fetchall()
+    for rule in rules:
+        if rule["min_score"] and rule["min_score"] > credit.MIN_SCORE:
+            if b_score is None or b_score < rule["min_score"]:
+                continue
+        if float(rule["balance"]) + EPS < float(req["principal"]):
+            continue
+        active_lent = float(db.execute(
+            "SELECT COALESCE(SUM(principal), 0) FROM loans WHERE lender_id = ? AND status = 'active'",
+            (rule["user_id"],),
+        ).fetchone()[0])
+        if active_lent + float(req["principal"]) > float(rule["max_total"]) + EPS:
+            continue
+        try:
+            lid, owed = fund_loan_request(db, req_id, rule["user_id"])
+            rescore(db, rule["user_id"], borrower_id)
+            return rule["username"], lid, owed
+        except TradeError:
+            continue
+    return None
+
+
+def cancel_loan_request(db, req_id, user_id):
+    """Borrower cancels their own open loan request."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        req = db.execute("SELECT * FROM loan_requests WHERE id = ?", (req_id,)).fetchone()
+        if req is None or req["status"] != "open" or req["borrower_id"] != user_id:
+            raise TradeError("That loan request isn't open any more.")
+        db.execute("UPDATE loan_requests SET status = 'cancelled', closed_at = ? WHERE id = ?", (now_str(), req_id))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
 @app.route("/loans")
 @login_required
 def loans():
@@ -8053,19 +8629,32 @@ def loans():
     history = db.execute(q + "WHERE l.status IN ('repaid', 'declined', 'cancelled', 'forgiven') "
                          "AND (l.lender_id = ? OR l.borrower_id = ?) "
                          "ORDER BY l.closed_at DESC LIMIT 30", (uid, uid)).fetchall()
+    open_requests = db.execute(
+        "SELECT r.*, u.username AS borrower FROM loan_requests r JOIN users u ON u.id = r.borrower_id "
+        "WHERE r.status = 'open' AND r.borrower_id != ? ORDER BY r.rate DESC, r.id DESC",
+        (uid,),
+    ).fetchall()
+    my_requests = db.execute(
+        "SELECT * FROM loan_requests WHERE status = 'open' AND borrower_id = ? ORDER BY id DESC",
+        (uid,),
+    ).fetchall()
+    auto_rule = db.execute("SELECT * FROM loan_auto_rules WHERE user_id = ?", (uid,)).fetchone()
     grace_end = {l["id"]: loan_grace_end(db, l) for l in borrowing + lending if l["status"] == "active"}
     now = now_str()
     # loans in default where this player is the lender: what they could collect from the borrower's bets
     collect = {l["id"]: collectable_positions(db, l, uid) for l in lending
                if l["status"] == "active" and grace_end[l["id"]] <= now}
-    # how each of your borrowers has handled loans before, shown beside their name
-    records = {bid: borrower_record(db, bid) for bid in {l["borrower_id"] for l in lending if l["borrower_id"]}}
+    # how each borrower has handled loans before, shown beside their name (active lending + open requests)
+    borrower_ids = ({l["borrower_id"] for l in lending if l["borrower_id"]}
+                    | {r["borrower_id"] for r in open_requests})
+    records = {bid: borrower_record(db, bid) for bid in borrower_ids}
     books = open_book_values(db)
     scores = {bid: get_credit(db, bid, books=books) for bid in records}
     mine = get_credit(db, uid, books=books)
     detail = credit_limit_detail(db, uid, credit_row=mine, books=books)
     limit, owe_now = detail["limit"], detail["owe"]
     return render_template("loans.html", for_me=for_me, borrowing=borrowing, lending=lending, history=history,
+                           open_requests=open_requests, my_requests=my_requests, auto_rule=auto_rule,
                            scores=scores, my_credit=mine, limit_detail=detail, tier_options=tier_options(db),
                            prefill_to=request.args.get("to", "")[:20], grace_end=grace_end, collect=collect, records=records, credit_limit=limit,
                            overdue_message=overdue_block(db, uid), LOAN_GRACE_DAYS=LOAN_GRACE_DAYS,
@@ -8218,6 +8807,78 @@ def loan_decline(lid):
     try:
         end_loan_offer(get_db(), lid, g.user["id"], "declined")
         flash("Offer declined.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("loans"))
+
+
+@app.post("/loans/request")
+@login_required
+def loan_request_create():
+    if rate_limited(f"loan_req:{g.user['id']}", 20, 3600):
+        flash("You've posted a lot of loan requests. Try again later.", "error")
+        return redirect(url_for("loans"))
+    try:
+        rid = request_loan(
+            get_db(), g.user["id"], _loan_number("amount"), _loan_number("rate"),
+            _loan_number("days", int), request.form.get("note", "").strip(),
+        )
+        matched = try_auto_fund_loan_request(get_db(), rid)
+        if matched:
+            lender_name, _, owed = matched
+            flash(f"Your loan request was instantly auto-funded by {lender_name}! You'll owe Ⓜ{owed:,.2f}.", "success")
+        else:
+            req = get_db().execute("SELECT * FROM loan_requests WHERE id = ?", (rid,)).fetchone()
+            flash(f"Loan request posted: Ⓜ{req['principal']:,.2f} at {req['rate']:g}% for {req['days']} days. "
+                  "Any lender can fund it directly.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("loans"))
+
+
+@app.post("/loans/requests/<int:rid>/fund")
+@login_required
+def loan_request_fund(rid):
+    try:
+        db = get_db()
+        req = db.execute("SELECT borrower_id FROM loan_requests WHERE id = ?", (rid,)).fetchone()
+        lid, owed = fund_loan_request(db, rid, g.user["id"])
+        rescore(db, g.user["id"], req["borrower_id"] if req else None)
+        flash(f"Loan funded! They'll owe you Ⓜ{owed:,.2f}.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("loans"))
+
+
+@app.post("/loans/requests/<int:rid>/cancel")
+@login_required
+def loan_request_cancel(rid):
+    try:
+        cancel_loan_request(get_db(), rid, g.user["id"])
+        flash("Loan request cancelled.", "success")
+    except TradeError as e:
+        flash(str(e), "error")
+    return redirect(url_for("loans"))
+
+
+@app.post("/loans/auto")
+@login_required
+def loan_auto_save():
+    db = get_db()
+    try:
+        if request.form.get("disable") == "1":
+            save_auto_lend_rule(db, g.user["id"], False)
+            flash("Auto-lend turned off.", "success")
+        else:
+            save_auto_lend_rule(
+                db, g.user["id"], True,
+                min_rate=_loan_number("min_rate"),
+                min_score=_loan_number("min_score", int),
+                max_per_loan=_loan_number("max_per_loan"),
+                max_days=_loan_number("max_days", int),
+                max_total=_loan_number("max_total"),
+            )
+            flash("Auto-lend saved and enabled! Your cash stays free until a matching loan request is posted.", "success")
     except TradeError as e:
         flash(str(e), "error")
     return redirect(url_for("loans"))
@@ -9175,6 +9836,7 @@ def admin_grant(uid):
     after = db.execute("SELECT balance FROM users WHERE id = ?", (uid,)).fetchone()[0]
     change = cents(after - before["balance"])  # can be less than asked if it would have gone below zero
     log_activity(db, uid, "admin", change, None, f"Balance adjusted by an admin ({g.user['username']})")
+    shift_tax_mark(db, uid, change)  # not income, and a removal isn't a loss to write off
     db.execute("COMMIT")
     target = db.execute("SELECT username FROM users WHERE id = ?", (uid,)).fetchone()["username"]
     log_audit("user.grant", "user", uid, target, f"{'+' if change >= 0 else '−'}Ⓜ{abs(change):,.2f}")
@@ -9220,6 +9882,9 @@ def delete_account(db, user_id):
         for l in db.execute("SELECT * FROM loans WHERE status = 'offered' AND (lender_id = ? OR borrower_id = ?)",
                             (user_id, user_id)).fetchall():
             close_loan_offer(db, l, "cancelled", "Loan offer cancelled (account deleted)")
+        db.execute("DELETE FROM loan_auto_rules WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM user_weekly_awards WHERE user_id = ?", (user_id,))
+        db.execute("DELETE FROM loan_requests WHERE borrower_id = ?", (user_id,))
         db.execute("DELETE FROM loans WHERE lender_id = ? OR borrower_id = ?", (user_id, user_id))
         reversed_total = 0.0
         for r in db.execute("SELECT DISTINCT market_id FROM trades WHERE user_id = ? ORDER BY market_id",

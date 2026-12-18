@@ -1507,8 +1507,10 @@ document.querySelectorAll('[data-star-form]').forEach(form => {
 document.querySelectorAll('form[data-lottery-form]').forEach(form => {
   const input = form.querySelector('#ticket-count');
   const btn = form.querySelector('#lottery-buy-btn');
-  const price = parseFloat(form.dataset.price) || 100;
+  let prices = [];
+  try { prices = JSON.parse(form.dataset.prices || '[]'); } catch (e) { prices = []; }
   const max = parseInt(form.dataset.max, 10) || 0;
+  const costOf = n => prices.slice(0, n).reduce((a, p) => a + p, 0);
   if (!input || !btn) return;
   const sync = () => {
     let n = parseInt(input.value, 10);
@@ -1516,7 +1518,7 @@ document.querySelectorAll('form[data-lottery-form]').forEach(form => {
     if (max > 0 && n > max) n = max;
     btn.disabled = max <= 0 || n < 1;
     btn.textContent = n >= 1
-      ? `Buy ${n} random ticket${n === 1 ? '' : 's'} · Ⓜ${(n * price).toLocaleString()}`
+      ? `Buy ${n} random ticket${n === 1 ? '' : 's'} · Ⓜ${costOf(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
       : 'Buy random ticket(s)';
   };
   form.querySelectorAll('[data-lottery-add]').forEach(b => b.addEventListener('click', () => {
@@ -1541,12 +1543,13 @@ document.querySelectorAll('form[data-bulk-sell-form]').forEach(form => {
   const boxes = [...document.querySelectorAll('input[name="ticket_ids"][form="bulk-sell-form"]')];
   const allBox = form.querySelector('[data-bulk-select-all]');
   const btn = form.querySelector('[data-bulk-sell-btn]');
-  const price = parseFloat(form.dataset.sellPrice) || 50;
   if (!btn || !boxes.length) return;
   const sync = () => {
-    const n = boxes.filter(b => b.checked).length;
+    const picked = boxes.filter(b => b.checked);
+    const n = picked.length;
+    const total = picked.reduce((a, b) => a + (parseFloat(b.dataset.sell) || 0), 0);
     btn.disabled = n === 0;
-    btn.textContent = n > 0 ? `Sell ${n} selected (Ⓜ${(n * price).toLocaleString()})` : 'Sell selected';
+    btn.textContent = n > 0 ? `Sell ${n} selected (Ⓜ${total.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : 'Sell selected';
     if (allBox) allBox.checked = n > 0 && n === boxes.length;
   };
   boxes.forEach(b => b.addEventListener('change', sync));
