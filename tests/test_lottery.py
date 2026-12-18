@@ -75,19 +75,22 @@ def test_next_draw_is_friday_245pm():
 
 
 def test_buy_tickets_global_uniqueness_cap_sellout_and_net_worth(env):
-    alice = make_user("alice", 20000.0)
-    bob = make_user("bob", 20000.0)
-    carol = make_user("carol", 20000.0)
-    dave = make_user("dave", 20000.0)
+    alice = make_user("alice", 200000.0)
+    bob = make_user("bob", 200000.0)
+    carol = make_user("carol", 200000.0)
+    dave = make_user("dave", 200000.0)
     db = appmod.connect()
 
-    # Net worth values each open ticket at Ⓜ50 (spending Ⓜ100 lowers net worth by Ⓜ50).
+    # Net worth values each open ticket at half what it cost (its sell-back value).
     nw_before = appmod.net_worths(db)[alice]
     codes_a = appmod.buy_lottery_tickets(db, alice, 100)
     assert len(codes_a) == 100
     assert len(set(codes_a)) == 100
+    paid = db.execute("SELECT SUM(price) FROM lottery_tickets WHERE user_id = ?", (alice,)).fetchone()[0]
+    assert paid == pytest.approx(sum(appmod.lottery_price_schedule(0.0, 0, 100)))
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(200000.0 - paid)
     nw_after = appmod.net_worths(db)[alice]
-    assert nw_after == pytest.approx(nw_before - 100 * 50.0)
+    assert nw_after == pytest.approx(nw_before - paid / 2, abs=0.5)
 
     # Per-user weekly limit is 100
     with pytest.raises(appmod.TradeError, match="100"):
@@ -153,30 +156,33 @@ def test_draw_rollover_and_jackpot_banner_and_last_week_ui(env):
     assert appmod.ensure_open_lottery_draw(db)["pot"] == 0.0   # no money from nowhere
     codes_a = appmod.buy_lottery_tickets(db, alice, 5)
     draw1 = appmod.ensure_open_lottery_draw(db)
-    assert draw1["pot"] == pytest.approx(500.0)
+    pot1 = sum(appmod.lottery_price_schedule(0.0, 0, 5))  # 100, 103, 106, 109, 112: dearer the more you hold
+    assert pot1 == pytest.approx(530.0)
+    assert draw1["pot"] == pytest.approx(pot1)
 
     # A winning code nobody holds: every prize rolls over in full, no banner
     miss = next(c for c in appmod.LOTTERY_ALL_CODES if c not in codes_a
                 and all(appmod.score_lottery_ticket(a, c)[0] == "none" for a in codes_a))
     res1 = appmod.settle_due_lottery(db, force_draw_id=draw1["id"], winning_code=miss)
-    assert res1["winners"] == [] and res1["other_paid"] == 0 and res1["next_pot"] == pytest.approx(500.0)
+    assert res1["winners"] == [] and res1["other_paid"] == 0 and res1["next_pot"] == pytest.approx(pot1)
     assert appmod.get_setting(db, "lottery_banner") == ""
     draw2 = appmod.ensure_open_lottery_draw(db)
-    assert draw2["pot"] == pytest.approx(500.0)
+    assert draw2["pot"] == pytest.approx(pot1)
 
-    # Now Bob buys tickets and hits the exact Jackpot: 60% of the 800 pot (less any share paid to smaller wins)
+    # Now Bob buys tickets and hits the exact Jackpot: 60% of the pot
     codes_b = appmod.buy_lottery_tickets(db, bob, 3)
+    pot2 = pot1 + sum(appmod.lottery_price_schedule(pot1, 0, 3))
     hit = codes_b[0]
     bob_before = db.execute("SELECT balance FROM users WHERE id = ?", (bob,)).fetchone()[0]
     res2 = appmod.settle_due_lottery(db, force_draw_id=draw2["id"], winning_code=hit)
     assert res2["winners"] == ["bob"]
-    assert res2["jackpot_paid"] == pytest.approx(0.60 * 800)
+    assert res2["jackpot_paid"] == pytest.approx(0.60 * pot2, abs=0.01)
     bob_after = db.execute("SELECT balance FROM users WHERE id = ?", (bob,)).fetchone()[0]
-    assert bob_after >= bob_before + 480.0
+    assert bob_after >= bob_before + res2["jackpot_paid"]
     assert "bob" in appmod.get_setting(db, "lottery_banner")
     # whatever wasn't paid out rolls over; nothing is added
     draw3 = appmod.ensure_open_lottery_draw(db)
-    assert draw3["pot"] == pytest.approx(800 - res2["jackpot_paid"] - res2["other_paid"])
+    assert draw3["pot"] == pytest.approx(pot2 - res2["jackpot_paid"] - res2["other_paid"])
     # Activity log has lottery entries for Bob
     act = db.execute("SELECT COUNT(*) FROM activity WHERE user_id = ? AND kind = 'lottery'", (bob,)).fetchone()[0]
     assert act >= 2
@@ -279,25 +285,26 @@ def test_bulk_sell_selected_and_sell_all_lottery_tickets(env):
 
     login(env, "alice")
     tok = csrf(env.get("/lottery"))
-    # Bulk sell 2 selected tickets -> +Ⓜ100, 3 remain open
+    # Tickets cost 100, 103, 106, 109, 112 (Ⓜ530) and sell back for half that
+    # Bulk sell the first 2 -> +Ⓜ101.50, 3 remain open
     r1 = env.post("/lottery/tickets/sell-bulk", data={"csrf_token": tok, "ticket_ids": [tids[0], tids[1]]},
                   follow_redirects=True)
     assert r1.status_code == 200
     assert b"Sold 2 lottery tickets" in r1.data
     db = appmod.connect()
-    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(1600.0)
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(2000.0 - 530.0 + 101.5)
     assert db.execute("SELECT COUNT(*) FROM lottery_tickets WHERE user_id = ? AND status = 'open'", (alice,)).fetchone()[0] == 3
     db.close()
 
-    # Sell all remaining 3 tickets -> +Ⓜ150, 0 remain open
+    # Sell all remaining 3 tickets -> +Ⓜ163.50, 0 remain open
     tok = csrf(env.get("/lottery"))
     r2 = env.post("/lottery/tickets/sell-bulk", data={"csrf_token": tok, "mode": "all"}, follow_redirects=True)
     assert r2.status_code == 200
     assert b"Sold 3 lottery tickets" in r2.data
     db = appmod.connect()
-    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(1750.0)
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (alice,)).fetchone()[0] == pytest.approx(2000.0 - 530.0 + 265.0)
     assert db.execute("SELECT COUNT(*) FROM lottery_tickets WHERE user_id = ? AND status = 'open'", (alice,)).fetchone()[0] == 0
-    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(250.0)  # 500 in, 250 sold back
+    assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(265.0)  # 530 in, 265 sold back
     db.close()
 
 
@@ -354,4 +361,94 @@ def test_the_jackpot_market_charges_an_entry_fee_into_the_pot(env):
     assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(10.0)
     appmod.execute_trade(db, alice, draw["market_id"], yes, "buy", 50.0)   # only the first bet pays it
     assert appmod.ensure_open_lottery_draw(db)["pot"] == pytest.approx(10.0)
+    db.close()
+
+
+def test_ticket_price_scales_with_the_pot_and_tickets_held():
+    assert appmod.lottery_ticket_price(0.0, 0) == 100.0
+    assert appmod.lottery_ticket_price(50000.0, 0) == 200.0       # 0.4% of the pot once that's over Ⓜ100
+    assert appmod.lottery_ticket_price(50000.0, 10) == 260.0      # +3% per ticket already held
+    # buying in one go costs the same as one at a time
+    one_by_one, pot = [], 1000.0
+    for held in range(20):
+        p = appmod.lottery_ticket_price(pot, held)
+        one_by_one.append(p)
+        pot += p
+    assert appmod.lottery_price_schedule(1000.0, 0, 20) == one_by_one
+
+
+def test_income_tax_brackets_are_marginal():
+    due = appmod.income_tax_due
+    assert due(0) == 0 and due(-500) == 0 and due(1000) == 0
+    assert due(2000) == 100.0                      # 10% of the 1,000 above Ⓜ1,000
+    assert due(20000) == 900.0 + 2000.0            # 10% of 9,000 + 20% of 10,000
+    assert due(1_000_000) == 900.0 + 18000.0 + 270000.0
+    assert due(2_000_000) == 900.0 + 18000.0 + 270000.0 + 400000.0  # 40% above Ⓜ1M
+    assert appmod.income_tax_rate(500) == 0.0 and appmod.income_tax_rate(5_000_000) == 0.40
+
+
+def test_weekly_income_tax_funds_the_pot_and_the_bottom(env):
+    rich = make_user("rich", 10000.0)
+    poor = [make_user(f"poor{i}", 100.0 + i) for i in range(4)]
+    mid = [make_user(f"mid{i}", 3000.0 + i) for i in range(4)]
+    db = appmod.connect()
+    for u in [rich] + poor + mid:  # everyone active lately
+        appmod.log_activity(db, u, "bonus", 0, None, "test")
+    db.commit()
+    appmod.set_missing_tax_marks(db)            # the clock starts now: nobody owes anything yet
+    assert db.execute("SELECT COUNT(*) FROM users WHERE tax_mark IS NULL").fetchone()[0] == 0
+
+    # rich gains Ⓜ20,000 this week; an admin gift isn't income
+    db.execute("UPDATE users SET balance = balance + 20000 WHERE id = ?", (rich,))
+    db.execute("UPDATE users SET balance = balance + 5000 WHERE id = ?", (mid[0],))
+    appmod.shift_tax_mark(db, mid[0], 5000.0)
+    db.commit()
+    assert appmod.taxable_gain(db, rich) == (20000.0, 2900.0)
+    total_before = db.execute("SELECT SUM(balance) FROM users").fetchone()[0]
+
+    draw = appmod.ensure_open_lottery_draw(db)
+    db.commit()
+    res = appmod.collect_income_tax(db, draw["id"])
+    assert res["collected"] == 2900.0 and res["payers"] == 1
+    bal = lambda u: db.execute("SELECT balance FROM users WHERE id = ?", (u,)).fetchone()[0]
+    assert bal(rich) == 30000.0 - 2900.0
+    assert bal(mid[0]) == 8000.0                # the admin gift wasn't taxed
+    # 20% to the poorest quarter of the 8 active non-payers (2 players), the rest into the pot
+    assert bal(poor[0]) == 100.0 + 290.0 and bal(poor[1]) == 101.0 + 290.0
+    assert bal(poor[2]) == 102.0 and bal(mid[1]) == 3001.0
+    d = db.execute("SELECT pot, tax_inflows FROM lottery_draws WHERE id = ?", (draw["id"],)).fetchone()
+    assert d["pot"] == d["tax_inflows"] == 2900.0 * 0.8
+    # nothing created or destroyed
+    assert db.execute("SELECT SUM(balance) FROM users").fetchone()[0] + d["pot"] == pytest.approx(total_before)
+
+    # only once per draw, and next week only new gains count (and rebates aren't taxed back)
+    assert appmod.collect_income_tax(db, draw["id"]) is None
+    assert appmod.taxable_gain(db, rich)[0] == 0.0
+    assert appmod.taxable_gain(db, poor[0])[0] == 0.0
+    # a losing week has to be won back before anything is taxed
+    db.execute("UPDATE users SET balance = balance - 5000 WHERE id = ?", (rich,))
+    db.commit()
+    assert appmod.taxable_gain(db, rich)[0] == 0.0
+    db.execute("UPDATE users SET balance = balance + 6000 WHERE id = ?", (rich,))
+    db.commit()
+    assert appmod.taxable_gain(db, rich)[0] == 1000.0
+    db.close()
+
+
+def test_income_tax_is_collected_with_the_draw_and_shown(env):
+    rich = make_user("rich", 1000.0)
+    db = appmod.connect()
+    appmod.set_missing_tax_marks(db)
+    db.execute("UPDATE users SET balance = balance + 11000 WHERE id = ?", (rich,))
+    db.commit()
+    draw = appmod.ensure_open_lottery_draw(db)
+    db.commit()
+    login(env, "rich")
+    page = env.get("/lottery").get_data(as_text=True)
+    assert "Income tax" in page and "Ⓜ11,000.00" in page and "Ⓜ1,100.00" in page  # 900 + 20% of 1,000
+    assert "Income tax" in env.get("/how-it-works").get_data(as_text=True)
+    res = appmod.settle_due_lottery(db, force_draw_id=draw["id"])
+    assert res is not None
+    assert db.execute("SELECT balance FROM users WHERE id = ?", (rich,)).fetchone()[0] == 12000.0 - 1100.0
+    assert db.execute("SELECT tax_inflows FROM lottery_draws WHERE id = ?", (draw["id"],)).fetchone()[0] == 1100.0  # nobody else to rebate, so it all goes in
     db.close()
